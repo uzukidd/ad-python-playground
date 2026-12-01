@@ -265,12 +265,12 @@ def main(args):
 
     try:
         # raise NotImplementedError
-        cfg_from_yaml_file("cfgs/kitti_models/pointpillar.yaml", cfg)
+        cfg_from_yaml_file("./cfgs/kitti_models/pointpillar.yaml", cfg)
         model = build_network(
             model_cfg=cfg.MODEL, num_class=len(cfg.CLASS_NAMES), dataset=pcs_dataset
         )
         model.load_params_from_file(
-            filename="D:/modelzoo/pointpillar_7728.pth", logger=logger, to_cpu=True
+            filename="./model_zoo/pcdet/carla/pointpillar_7728.pth"", logger=logger, to_cpu=True
         )
         model.cuda()
         model.eval()
@@ -282,7 +282,7 @@ def main(args):
     if args.preview:
         visualizers = {}
         view_status = ""
-        with open("asset/view_status.json", "r") as input_stream:
+        with open("./assets/view_status.json", "r") as input_stream:
             view_status = input_stream.read()
 
         for channel_name in pcs_dataset.preview_channel:
