@@ -83,12 +83,14 @@ class CameraFrame(NamedTuple):
     width: int
     height: int
     bgra: bytes
+    pose: object = None
 
 
 class camera_carla:
     """Attach a camera to a vehicle and keep only its latest BGRA frame."""
 
-    def __init__(self, carla_world, vehicle, config):
+    def __init__(self, carla_world, vehicle, config, *, on_frame=None):
+        self._on_frame = on_frame
         self.carla_world = carla_world
         self.vehicle = vehicle
         self.config = config
@@ -119,7 +121,10 @@ class camera_carla:
     def _camera_callback(self, image):
         self._latest_frame = CameraFrame(
             image.frame, image.timestamp, image.width, image.height, image.raw_data,
+            image.transform.get_matrix() if self._on_frame is not None else None,
         )
+        if self._on_frame is not None:
+            self._on_frame(self._latest_frame)
 
     def get_single_frame(self):
         return self._latest_frame

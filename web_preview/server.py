@@ -19,6 +19,7 @@ _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
     "/camera.js": ("camera.js", "text/javascript; charset=utf-8"),
+    "/recording.js": ("recording.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -99,6 +100,9 @@ class _Handler(BaseHTTPRequestHandler):
         ):
             self._reply(403)
             return
+        if self.path in ("/api/recording/start", "/api/recording/stop"):
+            self._recording_action(self.path.rsplit("/", 1)[-1])
+            return
         if self.path != "/api/confidence" or self.preview.confidence_settings()[0] is None:
             self._reply(404)
             return
@@ -117,6 +121,34 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._reply(204)
 
+    def _json(self, status, payload):
+        self._reply(status, json.dumps(payload).encode("utf-8"),
+                    Content_Type="application/json; charset=utf-8")
+
+    def _recording_action(self, action):
+        recorder = self.preview._recorder
+        if recorder is None:
+            self._reply(404)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._reply(415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 128 or json.loads(self.rfile.read(length)) != {}:
+                raise ValueError
+        except (ValueError, TimeoutError):
+            self._json(400, {"error": "Expected an empty JSON object"})
+            return
+        try:
+            result = recorder.start() if action == "start" else recorder.stop()
+        except ValueError as exc:
+            self._json(409, {"error": str(exc)})
+        except OSError as exc:
+            self._json(500, {"error": str(exc)})
+        else:
+            self._json(200, result)
+
     @staticmethod
     def _confidence_headers(value):
         return {} if value is None else {"X_Min_Confidence": value}
@@ -129,6 +161,11 @@ class _Handler(BaseHTTPRequestHandler):
         if target.path in _ASSETS:
             name, content_type = _ASSETS[target.path]
             self._reply(200, Path(__file__).with_name(name).read_bytes(), Content_Type=content_type)
+        elif target.path == "/api/recording":
+            if self.preview._recorder is None:
+                self._reply(404)
+            else:
+                self._json(200, self.preview._recorder.status())
         elif target.path in ("/api/camera", "/api/cameras"):
             names = tuple(self.preview._cameras)
             payload = names if target.path == "/api/cameras" else next(iter(names), None)
@@ -210,7 +247,7 @@ class WebPointCloudPreview:
 
     def __init__(self, channels, port=None, *, max_points=60_000, max_fps=10,
                  reconstruct=None, ego_mesh=None, logger=None, confidence=None, tracking=False,
-                 camera=None, cameras=()):
+                 camera=None, cameras=(), recorder=None):
         if max_points < 1 or max_fps <= 0:
             raise ValueError("max_points and max_fps must be positive")
         self.channels = tuple(dict.fromkeys(channels))
@@ -224,6 +261,7 @@ class WebPointCloudPreview:
         self._server = self._thread = None
         self._reconstruct = reconstruct
         self._tracking = tracking
+        self._recorder = recorder
         camera_previews = ((camera,) if camera is not None else ()) + tuple(cameras)
         self._cameras = {preview.name: preview for preview in camera_previews}
         if len(self._cameras) != len(camera_previews):

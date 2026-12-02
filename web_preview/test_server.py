@@ -28,6 +28,24 @@ class WebPointCloudPreviewTests(unittest.TestCase):
         with response:
             return response.code, response.headers, response.read()
 
+    def test_recording_start_and_stop_require_local_json(self):
+        self.assertEqual(self.get("/api/recording")[0], 404)
+        recorder = Mock()
+        recorder.status.return_value = {"state": "idle", "saved": 0, "output": None, "error": None}
+        recorder.start.return_value = {**recorder.status.return_value, "state": "recording"}
+        recorder.stop.return_value = {**recorder.status.return_value, "state": "stopped"}
+        preview = WebPointCloudPreview(["detector"], port=0, recorder=recorder)
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        self.assertEqual(self.get("/recording.js")[0], 200)
+        self.assertEqual(json.loads(self.get("/api/recording")[2])["state"], "idle")
+        headers = {"Content-Type": "application/json", "Origin": self.url}
+        self.assertEqual(self.get("/api/recording/start", {**headers, "Origin": "https://other.test"}, b"{}")[0], 403)
+        self.assertEqual(self.get("/api/recording/start", headers, b'{"output":"other"}')[0], 400)
+        recorder.start.assert_not_called()
+        self.assertEqual(json.loads(self.get("/api/recording/start", headers, b"{}")[2])["state"], "recording")
+        self.assertEqual(json.loads(self.get("/api/recording/stop", headers, b"{}")[2])["state"], "stopped")
+
     def test_camera_stream_is_optional_and_independent_of_lidar(self):
         from io import BytesIO
         from types import SimpleNamespace

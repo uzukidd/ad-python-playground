@@ -122,6 +122,7 @@ class lidar_carla:
         pcs_frames_cache=1,
     ) -> None:
         self._latest_scan = None
+        self.on_scan = None
         self.last_scan_pose = None
         self.last_scan_frame = None
         self.vehicle = vehicle
@@ -326,8 +327,12 @@ class lidar_carla:
         data = data.reshape((-1, 4))
         data[:, 1] = -data[:, 1]
         # Publish points, simulation timestamp, and sensor pose as one callback snapshot.
-        self._latest_scan = (data, point_cloud.timestamp, point_cloud.transform.get_matrix(),
-                             getattr(point_cloud, "frame", None))
+        scan = (data, point_cloud.timestamp, point_cloud.transform.get_matrix(),
+                getattr(point_cloud, "frame", None))
+        self._latest_scan = scan
+        callback = self.on_scan
+        if callback is not None:
+            callback(scan)
 
         if self.pcs_cache:
             data.astype(np.float32).tofile("./.np_cache/carla_pcs.bin")

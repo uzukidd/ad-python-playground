@@ -21,6 +21,11 @@
     #min-confidence { width: 100px; accent-color: #ffac56; }
     #confidence-value { min-width: 4ch; color: #ffac56; font-variant-numeric: tabular-nums; }
     #status { color: #a9bfd3; }
+    #recording-control:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; flex: 0 0 100%; min-width: 0; }
+    #recording-control button:disabled { opacity: .55; cursor: default; }
+    #recording-status, #recording-output { color: #a9bfd3; }
+    #recording-output { min-width: 0; max-width: min(100%, 38ch); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #recording-error:not([hidden]) { flex-basis: 100%; color: #ffac80; overflow-wrap: anywhere; }
     main { flex: 1; position: relative; min-height: 0; }
     canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
     canvas:active { cursor: grabbing; }
@@ -38,6 +43,7 @@
   </style>
   <script src="/viewer.js" defer></script>
   <script src="/camera.js" defer></script>
+  <script src="/recording.js" defer></script>
 </head>
 <body>
   <header>
@@ -60,6 +66,14 @@
     <button id="top" type="button" title="Switch to orthographic bird’s-eye view">Top view</button>
     <button id="reset" type="button">Reset view</button>
     <span id="status" role="status">Connecting…</span>
+    <section id="recording-control" aria-label="KITTI capture" hidden>
+      <strong>KITTI capture</strong>
+      <button id="recording-start" type="button" disabled>Start capture</button>
+      <button id="recording-stop" type="button" disabled>Stop capture</button>
+      <span id="recording-status" role="status"></span>
+      <span id="recording-output" hidden></span>
+      <span id="recording-error" role="status" hidden></span>
+    </section>
   </header>
   <main>
     <canvas id="viewer" aria-label="Interactive 3D point cloud"></canvas>

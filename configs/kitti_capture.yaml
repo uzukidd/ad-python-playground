@@ -1,0 +1,13 @@
+# Relative output paths are resolved from the launch directory.
+output_dir: ./data/kitti_capture
+camera: CAM_FRONT         # Full camera name from --camera-config
+sample_interval_seconds: 0.10  # Minimum simulation seconds between samples (KITTI raw: 10 Hz)
+max_frames: 200
+max_distance: 70.0        # Meters from the recording camera
+include_empty: true       # Keep frames without matching boxes
+occlusion: 3              # Unknown; visibility is not estimated from depth
+# Ordered rules: the first matching glob wins. Ego is never exported.
+classes:
+  Cyclist: ['vehicle.*.crossbike', 'vehicle.*.century', 'vehicle.*.omafiets']
+  Pedestrian: ['walker.pedestrian.*']
+  Car: ['vehicle.*']      # Fallback; refine this glob list if you need passenger cars only

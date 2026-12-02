@@ -1,7 +1,6 @@
 from utils import *
 import carla
 
-from detectors import torch_script_module
 from carla_control import carla_client
 
 # from utils.mods.post_processing import mono_label_distance_tracker, multi_classes_assemble_tracker
@@ -13,16 +12,10 @@ import time
 import os
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 
-try:
-    import pcdet.config
-    from pcdet.datasets import DatasetTemplate
-    from pcdet.models import build_network
-    from pcdet.utils import common_utils
-except Exception as e:
-    print(e)
-    print("pcdet is not installed")
+import pcdet.config
 
 import argparse
+from copy import deepcopy
 
 
 def parse_arguments():
@@ -80,6 +73,16 @@ def parse_arguments():
         help="attach RGB cameras from a single-camera or rig YAML (requires --web-preview)",
     )
     argparser.add_argument(
+        "--kitti-capture-config",
+        metavar="YAML",
+        help="enable local KITTI recording controls (requires --web-preview and --camera-config)",
+    )
+    argparser.add_argument(
+        "--object-detect",
+        action="store_true",
+        help="enable PointPillar object detection (off by default)",
+    )
+    argparser.add_argument(
         "--web-reconstruct",
         action="store_true",
         help="enable GCPR16 shape reconstruction for car detections in the browser preview",
@@ -106,10 +109,14 @@ def parse_arguments():
         argparser.error("--web-preview-port must be between 0 and 65535")
     if args.camera_config and not args.web_preview:
         argparser.error("--camera-config requires --web-preview")
+    if args.kitti_capture_config and not (args.web_preview and args.camera_config):
+        argparser.error("--kitti-capture-config requires --web-preview and --camera-config")
     if args.web_reconstruct and not args.web_preview:
         argparser.error("--web-reconstruct requires --web-preview")
     if args.reconstruction_matrices_dir and not args.web_reconstruct:
         argparser.error("--reconstruction-matrices-dir requires --web-reconstruct")
+    if args.evaluate and not args.object_detect:
+        argparser.error("--evaluate requires --object-detect")
     return args
 
 
@@ -119,9 +126,9 @@ class replay_finished(Exception):
 
 def carla_ticking(client, idx, data_dict):
     before_time = time.perf_counter()
-    client.carla_world.tick()
+    frame_id = client.carla_world.tick()
     after_time = time.perf_counter()
-    return after_time - before_time, None
+    return after_time - before_time, frame_id
 
 
 def model_forwarding(model, idx, data_dict, score_threshold=None):
@@ -211,6 +218,17 @@ def main(args):
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Invalid camera config: {exc}") from exc
 
+    capture_config = None
+    if args.kitti_capture_config:
+        from kitti_capture import CaptureConfig
+
+        try:
+            capture_config = CaptureConfig.load(args.kitti_capture_config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid KITTI capture config: {exc}") from exc
+        if not any(camera.name == capture_config.camera for camera in camera_configs):
+            raise SystemExit(f"KITTI capture camera {capture_config.camera!r} is not in --camera-config")
+
     client = carla_client(host=args.host, port=args.port, logger=logger)
     client.init_client()
     client.start_client()
@@ -222,42 +240,45 @@ def main(args):
     # client.connect_to_vehicle(args.rolename, noisy_lidar=args.noisy_lidar)
 
     cfg = pcdet.config.cfg_from_yaml_file(args.config_filename, pcdet.config.cfg)
+    dataset_cfg = cfg.DATA_CONFIG
+    if not args.object_detect:
+        # Keep preview filters, but skip voxelization used only by the detector.
+        dataset_cfg = deepcopy(dataset_cfg)
+        for channel, processors in (dataset_cfg.DATA_PROCESSOR or {}).items():
+            dataset_cfg.DATA_PROCESSOR[channel] = [
+                step for step in processors if step["NAME"] != "transform_points_to_voxels"
+            ]
     pcs_dataset = carla_point_cloud_dataset(
-        dataset_cfg=cfg.DATA_CONFIG,
+        dataset_cfg=dataset_cfg,
         logger=logger,
         lidar=client.lidar_t,
         class_names=cfg.CLASS_NAMES,
     )
-    # object_tracker = multi_classes_assemble_tracker(num_classes=4, track_length=25, multi_head=True)
-    # try:
-    #     model = torch.jit.load("./torch_scripts/point_pillar_model.pt")
-    #     model.cuda()
-    #     model.eval()
-    # except Exception as e:
-    #     logger.error(f"Failed to load jit model from: {e}")
-    #     model = None
 
     model = None
+    if args.object_detect:
+        try:
+            from pcdet.models import build_network
 
-    try:
-        # raise NotImplementedError
-        cfg_from_yaml_file("./cfgs/kitti_models/pointpillar.yaml", cfg)
-        model = build_network(
-            model_cfg=cfg.MODEL, num_class=len(cfg.CLASS_NAMES), dataset=pcs_dataset
-        )
-        model.load_params_from_file(
-            filename="./model_zoo/pcdet/carla/pointpillar_7728.pth", logger=logger, to_cpu=True
-        )
-        model.cuda()
-        model.eval()
-    except Exception as e:
-        model = None
-        print(e)
-        logger.error("Failed to load model")
+            cfg_from_yaml_file("./cfgs/kitti_models/pointpillar.yaml", cfg)
+            model = build_network(
+                model_cfg=cfg.MODEL, num_class=len(cfg.CLASS_NAMES), dataset=pcs_dataset
+            )
+            model.load_params_from_file(
+                filename="./model_zoo/pcdet/carla/pointpillar_7728.pth", logger=logger, to_cpu=True
+            )
+            model.cuda()
+            model.eval()
+        except Exception as e:
+            model = None
+            logger.error("Failed to load PointPillar: %s", e)
+    else:
+        logger.info("PointPillar detection disabled; pass --object-detect to enable it")
 
     visualizers = None
     web_preview = None
     cameras = []
+    recorder = None
     reconstruct = None
     ego_box = None
     timing_width = 0
@@ -303,19 +324,34 @@ def main(args):
                 from web_preview.camera import CameraPreview
 
                 for config in camera_configs:
-                    camera = camera_carla(client.carla_world, client.vehicle, config)
+                    capture_camera = capture_config is not None and config.name == capture_config.camera
+                    if capture_camera:
+                        from kitti_capture import KittiRecorder
+
+                        recorder = KittiRecorder(capture_config, config.fov, logger)
+                    camera = camera_carla(
+                        client.carla_world, client.vehicle, config,
+                        on_frame=recorder.add_camera if capture_camera else None,
+                    )
                     cameras.append(camera)
                     try:
                         preview = CameraPreview(camera)
                         camera.init_camera()
                         camera_previews.append(preview)
                     except (RuntimeError, ValueError, ImportError) as exc:
+                        if capture_camera:
+                            raise SystemExit(f"KITTI capture camera {config.name!r} unavailable: {exc}") from exc
                         logger.warning("RGB camera %s unavailable: %s", config.name, exc)
-            initial_threshold = float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH)
+            if recorder is not None:
+                client.lidar_t.on_scan = recorder.add_lidar
+            initial_threshold = (
+                float(model.model_cfg.POST_PROCESSING.SCORE_THRESH) if model is not None else None
+            )
             web_preview = WebPointCloudPreview(
                 pcs_dataset.preview_channel, port=args.web_preview_port,
                 reconstruct=reconstruct, ego_mesh=ego_mesh, logger=logger,
                 confidence=initial_threshold, tracking=bool(trackers), cameras=camera_previews,
+                recorder=recorder,
             )
             try:
                 url = web_preview.start()
@@ -334,7 +370,9 @@ def main(args):
                 if client.vehicle.actor_state == carla.ActorState.Invalid:
                     raise replay_finished()
 
-                ticking_time, _ = carla_ticking(client, idx, None)
+                ticking_time, capture_frame = carla_ticking(client, idx, None)
+                if recorder is not None:
+                    recorder.add_world(client.carla_world, client.vehicle.id, capture_frame)
 
                 for channel_name, data_dict in data_series.items():
                     vis = visualizers.get(channel_name) if visualizers else None
@@ -485,6 +523,9 @@ def main(args):
     finally:
         if web_preview is not None:
             web_preview.close()
+        if recorder is not None:
+            client.lidar_t.on_scan = None
+            recorder.close()
         for camera in reversed(cameras):
             try:
                 camera.close()
