@@ -53,11 +53,36 @@ def parse_arguments():
         default="hero",
         help="rolename of the ego vehicle",
     )
-    argparser.add_argument(
+    preview = argparser.add_mutually_exclusive_group()
+    preview.add_argument(
         "-v",
         "--preview",
         action="store_true",
-        help="open an open3d windows to preview current frame",
+        help="preview current frame in Open3D",
+    )
+    preview.add_argument(
+        "--web-preview",
+        action="store_true",
+        help="preview the current point cloud in a local browser",
+    )
+    argparser.add_argument(
+        "--web-preview-port",
+        type=int,
+        metavar="PORT",
+        help=(
+            "browser preview port (default: 8765 with fallback to a free port; "
+            "0 always picks a free port)"
+        ),
+    )
+    argparser.add_argument(
+        "--web-reconstruct",
+        action="store_true",
+        help="enable GCPR16 shape reconstruction for car detections in the browser preview",
+    )
+    argparser.add_argument(
+        "--reconstruction-matrices-dir",
+        metavar="PATH",
+        help="override the GCPR16 pretrained matrices directory",
     )
     argparser.add_argument(
         "-n",
@@ -72,6 +97,12 @@ def parse_arguments():
         help="evaluate result after finishing replay",
     )
     args = argparser.parse_args()
+    if args.web_preview_port is not None and not 0 <= args.web_preview_port <= 65535:
+        argparser.error("--web-preview-port must be between 0 and 65535")
+    if args.web_reconstruct and not args.web_preview:
+        argparser.error("--web-reconstruct requires --web-preview")
+    if args.reconstruction_matrices_dir and not args.web_reconstruct:
+        argparser.error("--reconstruction-matrices-dir requires --web-reconstruct")
     return args
 
 
@@ -86,11 +117,14 @@ def carla_ticking(client, idx, data_dict):
     return after_time - before_time, None
 
 
-def model_forwarding(model, idx, data_dict):
+def model_forwarding(model, idx, data_dict, score_threshold=None):
     pred_dicts, final_boxes, final_scores, final_labels = None, None, None, None
     before_time = time.perf_counter()
 
     if data_dict["points"] is not None:
+        if score_threshold is not None:
+            # Apply the UI setting on the inference thread, before OpenPCDet runs NMS.
+            model.model_cfg.POST_PROCESSING.SCORE_THRESH = score_threshold
         pred_dicts, ret_dict = model.forward(data_dict)
 
         if isinstance(pred_dicts, list):
@@ -102,17 +136,33 @@ def model_forwarding(model, idx, data_dict):
             box_preds = pred_dicts["pred_boxes"]
             label_preds = pred_dicts["pred_labels"]
             selected, selected_scores = class_agnostic_nms(
-                box_scores=cls_preds, box_preds=box_preds, score_thresh=0.1
+                box_scores=cls_preds, box_preds=box_preds,
+                score_thresh=0.1 if score_threshold is None else score_threshold,
             )
             cls_preds = cls_preds[selected]
             label_preds = label_preds[selected]
             box_preds = box_preds[selected]
+            pred_dicts = [
+                {
+                    "pred_scores": cls_preds,
+                    "pred_labels": label_preds,
+                    "pred_boxes": box_preds,
+                }
+            ]
 
         final_scores = cls_preds
         final_labels = label_preds
         final_boxes = box_preds
     after_time = time.perf_counter()
     return after_time - before_time, pred_dicts, final_boxes, final_scores, final_labels
+
+
+def carla_gt_labels(boxes):
+    if boxes is None or boxes.ndim != 2 or boxes.shape[1] < 8:
+        return None
+    # The CARLA LiDAR adapter writes fixed class IDs in column 7.
+    class_names = {1: "Car", 2: "Pedestrian", 3: "Cyclist"}
+    return [class_names.get(label, "Unknown") for label in boxes[:, 7]]
 
 
 def scene_rendering(
@@ -185,26 +235,69 @@ def main(args):
         model.cuda()
         model.eval()
     except Exception as e:
+        model = None
         print(e)
         logger.error("Failed to load model")
 
     visualizers = None
-    if args.preview:
-        visualizers = {}
-        view_status = ""
-        with open("./assets/view_status.json", "r") as input_stream:
-            view_status = input_stream.read()
-
-        for channel_name in pcs_dataset.preview_channel:
-            visualizers[channel_name] = o3d.visualization.Visualizer()
-            visualizers[channel_name].create_window(
-                window_name=channel_name, width=1920, height=1080
-            )
-            visualizers[channel_name].set_view_status(view_status)
-
+    web_preview = None
+    reconstruct = None
+    ego_box = None
+    timing_width = 0
+    trackers = {}
+    tracking_revision = None
     gt_annos = {channel_name: [] for channel_name in pcs_dataset.preview_channel}
     det_annos = {channel_name: [] for channel_name in pcs_dataset.preview_channel}
     try:
+        if args.preview:
+            visualizers = {}
+            with open("./assets/view_status.json", "r") as input_stream:
+                view_status = input_stream.read()
+
+            for channel_name in pcs_dataset.preview_channel:
+                vis = o3d.visualization.Visualizer()
+                vis.create_window(window_name=channel_name, width=1920, height=1080)
+                visualizers[channel_name] = vis
+                vis.set_view_status(view_status)
+        elif args.web_preview:
+            from web_preview import WebPointCloudPreview
+            from web_preview.reconstruction import without_ego_prediction
+
+            if model is not None:
+                from ekf_tracking import LidarTracking
+
+                trackers = {channel: LidarTracking() for channel in pcs_dataset.preview_channel}
+                ego_box = client.lidar_t.ego_box_in_lidar()
+            ego_mesh = None
+            if args.web_reconstruct:
+                try:
+                    from web_preview.reconstruction import VehicleShapeReconstructor
+
+                    reconstructor = VehicleShapeReconstructor(args.reconstruction_matrices_dir)
+                    ego_geometry = ego_box if ego_box is not None else client.lidar_t.ego_box_in_lidar()
+                    ego_mesh = reconstructor.ego_mesh(ego_geometry)
+                    ego_box = ego_geometry
+                    reconstruct = reconstructor
+                except (ImportError, OSError, RuntimeError, ValueError) as e:
+                    logger.warning("GCPR16 reconstruction unavailable; keeping Web preview: %s", e)
+            initial_threshold = float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH)
+            web_preview = WebPointCloudPreview(
+                pcs_dataset.preview_channel, port=args.web_preview_port,
+                reconstruct=reconstruct, ego_mesh=ego_mesh, logger=logger,
+                confidence=initial_threshold, tracking=bool(trackers),
+            )
+            try:
+                url = web_preview.start()
+            except OSError as e:
+                port = args.web_preview_port
+                if port:
+                    raise SystemExit(
+                        f"Cannot start Web preview on 127.0.0.1:{port}: {e}\n"
+                        "Try --web-preview-port 0 to select a free port."
+                    ) from e
+                raise SystemExit(f"Cannot start Web preview on 127.0.0.1: {e}") from e
+            print(f"Web point cloud preview: {url}", flush=True)
+
         with torch.no_grad():
             for idx, data_series in enumerate(pcs_dataset):
                 if client.vehicle.actor_state == carla.ActorState.Invalid:
@@ -212,33 +305,32 @@ def main(args):
 
                 ticking_time, _ = carla_ticking(client, idx, None)
 
-                for channel_name, channel in data_series.items():
-                    data_dict = data_series[channel_name]
-
-                    vis = None
-                    if visualizers:
-                        vis = visualizers[channel_name]
-
-                    ind_gt_annos = gt_annos[channel_name]
-                    ind_det_annos = det_annos[channel_name]
+                for channel_name, data_dict in data_series.items():
+                    vis = visualizers.get(channel_name) if visualizers else None
 
                     pre_time = data_dict["pre_time"]
                     forward_time, render_time = 0.0, 0.0
                     final_boxes, final_scores, final_labels = None, None, None
+                    tracking_time = 0.0
                     gt_boxes = data_dict.get("gt_boxes", None)
 
                     if data_dict["points"] is not None:
-                        batch_dict = pcs_dataset.collate_batch([data_dict])
-                        load_data_to_gpu(batch_dict)
+                        score_threshold, confidence_revision = (
+                            web_preview.confidence_settings() if web_preview is not None else (None, None)
+                        )
+                        preview_prediction = {}
+                        if model is not None or vis:
+                            batch_dict = pcs_dataset.collate_batch([data_dict])
 
                         if model is not None:
+                            load_data_to_gpu(batch_dict)
                             (
                                 forward_time,
                                 pred_dicts,
                                 final_boxes,
                                 final_scores,
                                 final_labels,
-                            ) = model_forwarding(model, idx, batch_dict)
+                            ) = model_forwarding(model, idx, batch_dict, score_threshold=score_threshold)
                             annos = pcs_dataset.generate_prediction_dicts(
                                 batch_dict,
                                 pred_dicts,
@@ -246,18 +338,56 @@ def main(args):
                                 output_path=None,
                             )
 
-                            ind_gt_annos += [
-                                {
-                                    "frame_id": data_dict["frame_id"],
-                                    "gt_boxes": data_dict.get("gt_boxes", None),
-                                }
-                            ]
-                            ind_det_annos += annos
-                        else:
-                            forward_time = 0.0
-                            final_boxes = None
-                            final_scores = None
-                            final_labels = None
+                            if channel_name in gt_annos:
+                                gt_annos[channel_name].append(
+                                    {
+                                        "frame_id": data_dict["frame_id"],
+                                        "gt_boxes": data_dict.get("gt_boxes", None),
+                                    }
+                                )
+                                det_annos[channel_name].extend(annos)
+                            if web_preview is not None and annos:
+                                # Reuse the postprocessed boxes and annotations already on the CPU.
+                                preview_prediction = annos[0]
+                        if web_preview is not None:
+                            before_preview = time.perf_counter()
+                            if ego_box is not None:
+                                preview_prediction = without_ego_prediction(preview_prediction, ego_box)
+                            tracks = None
+                            reconstruction_tracking = ((), frozenset()) if reconstruct is not None else None
+                            if trackers:
+                                if tracking_revision is not None and tracking_revision != confidence_revision:
+                                    trackers = {channel: LidarTracking() for channel in trackers}
+                                tracking_revision = confidence_revision
+                                tracker = trackers.get(channel_name)
+                                scan_pose = client.lidar_t.last_scan_pose
+                                if tracker is not None and scan_pose is not None:
+                                    started_tracking = time.perf_counter()
+                                    tracks = tracker.update(
+                                        preview_prediction, *scan_pose,
+                                        frame_number=client.lidar_t.last_scan_frame,
+                                    )
+                                    if reconstruct is not None:
+                                        reconstruction_tracking = (tracker.assignments, tracker.active_ids)
+                                    tracking_time = time.perf_counter() - started_tracking
+                            web_preview.publish(
+                                channel_name,
+                                data_dict["frame_id"],
+                                data_dict["points"],
+                                gt_boxes=gt_boxes,
+                                gt_labels=carla_gt_labels(gt_boxes),
+                                pred_boxes=preview_prediction.get("boxes_lidar"),
+                                pred_labels=preview_prediction.get("name"),
+                                pred_scores=preview_prediction.get("score"),
+                                tracks=tracks,
+                                reconstruction_tracking=reconstruction_tracking,
+                                confidence_revision=confidence_revision,
+                                compute_seconds=(
+                                    pre_time + ticking_time + forward_time
+                                    + (time.perf_counter() - before_preview)
+                                ),
+                            )
+                            render_time = time.perf_counter() - before_preview
                         if vis:
                             render_time, _ = scene_rendering(
                                 idx,
@@ -290,29 +420,45 @@ def main(args):
 
                         # render_time = time.perf_counter() - render_time
 
-                        # print(f"Channel name: {channel_name}")
-                        print(
-                            f"Compute time: {pre_time:.3f} + {ticking_time:.3f} + {forward_time:.3f} + {render_time:.3f} == {pre_time + ticking_time + forward_time + render_time:.3f}s",
-                            end="\r",
+                        pipeline_time = pre_time + ticking_time + forward_time + render_time
+                        timing_line = (
+                            f"Compute time: {pre_time:.3f} + {ticking_time:.3f} + "
+                            f"{forward_time:.3f} + {render_time:.3f} = {pipeline_time:.3f}s"
                         )
+                        if trackers and tracking_time > 0:
+                            timing_line += f" | EKF {tracking_time * 1000:.1f}ms"
+                        if web_preview is not None and reconstruct is not None:
+                            timing = web_preview.latest_reconstruction_timing(channel_name)
+                            if timing is None:
+                                timing_line += " | Recon: waiting"
+                            else:
+                                frame_id, frame_pipeline, recon_time = timing
+                                timing_line += (
+                                    f" | Recon frame {frame_id}: {frame_pipeline:.3f}s pipeline + "
+                                    f"{recon_time:.3f}s recon = {frame_pipeline + recon_time:.3f}s"
+                                )
+                        print("\r" + timing_line.ljust(timing_width), end="", flush=True)
+                        timing_width = len(timing_line)
                         # print(
                         #     f"Target amount: {len(final_boxes if (final_boxes is not None) else [])}"
                         # )
                         # logger.info(f"current uuid:{object_tracker.get_last_uuid()}")
     except replay_finished:
-        print("replay finished!")
+        print("\nreplay finished!")
     except KeyboardInterrupt:
-        print("replay interrupted!")
+        print("\nreplay interrupted!")
     except Exception as e:
         import traceback
 
         traceback.print_exc()
     finally:
+        if web_preview is not None:
+            web_preview.close()
         if visualizers:
-            for channel_name in pcs_dataset.preview_channel:
-                visualizers[channel_name].destroy_window()
+            for vis in visualizers.values():
+                vis.destroy_window()
         client.close_client()
-        print("CarLA client closed!")
+        print("\nCarLA client closed!")
 
     if args.evaluate:
         print("start evaluation")

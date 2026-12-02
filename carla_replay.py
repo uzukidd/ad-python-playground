@@ -270,7 +270,7 @@ def main(args):
             model_cfg=cfg.MODEL, num_class=len(cfg.CLASS_NAMES), dataset=pcs_dataset
         )
         model.load_params_from_file(
-            filename="./model_zoo/pcdet/carla/pointpillar_7728.pth"", logger=logger, to_cpu=True
+            filename="./model_zoo/pcdet/carla/pointpillar_7728.pth", logger=logger, to_cpu=True
         )
         model.cuda()
         model.eval()

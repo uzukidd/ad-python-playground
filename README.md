@@ -7,13 +7,21 @@ https://github.com/Uzukidd/beamng_python_experiment/assets/53105227/c22ee48c-eca
 * OpenPCDet (Optional, if you want to use the model built using OpenPCDet)
 * CarLA Client or BeamNG Client
 
+## Quick demo
+
+Open CarLA simulator and run as follows: 
+
+```bash
+python carla_perception.py --preview
+```
+
 ## Usage
 
 * CarLA
-  ```
+  ```bash
   usage: carla_replay.py [-h] [--host H] [-p P] [-f F] [-c CONFIG_FILENAME] [-r ROLENAME] [-v] [-n]
                          [-e]
-
+  
   options:
     -h, --help            show this help message and exit
     --host H              IP of the host server (default: 127.0.0.1)

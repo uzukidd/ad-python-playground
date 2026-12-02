@@ -16,6 +16,12 @@ import numpy as np
 from queue import Queue
 
 
+# Match the existing CARLA GT IDs: 1 for cars and 3 for two-wheelers.
+_STATIC_VEHICLE_LABELS = (
+    ("Car", 1), ("Truck", 1), ("Bus", 1), ("Motorcycle", 3), ("Bicycle", 3),
+)
+
+
 class lidar:
     def __init__(
         self,
@@ -115,16 +121,19 @@ class lidar_carla:
         pcs_cache=False,
         pcs_frames_cache=1,
     ) -> None:
-        # self.pcs_frames = Queue(pcs_frames_cache)
-        self.pcs_frames = None
+        self._latest_scan = None
+        self.last_scan_pose = None
+        self.last_scan_frame = None
         self.vehicle = vehicle
         self.carla_world = carla_world
         self.logger = logger
         self.lidar_para = lidar_para
         self.lidar = None
+        self._lidar_mount = None
 
         self.need_gt = need_gt
         self.ground_truth = None
+        self._static_vehicle_boxes = None
 
         self.pcs_cache = pcs_cache
 
@@ -132,12 +141,25 @@ class lidar_carla:
         lidar_bp = self.generate_lidar_bp(self.lidar_para, self.carla_world)
 
         user_offset = carla.Location(0.0, 0.0, 0.0)
-        lidar_transform = carla.Transform(carla.Location(x=-0.5, z=1.8) + user_offset)
+        self._lidar_mount = carla.Transform(carla.Location(x=-0.5, z=1.8) + user_offset)
 
         self.lidar = self.carla_world.spawn_actor(
-            lidar_bp, lidar_transform, attach_to=self.vehicle
+            lidar_bp, self._lidar_mount, attach_to=self.vehicle
         )
         self.lidar.listen(self._pcs_callback)
+
+    def ego_box_in_lidar(self):
+        """Return the rigidly attached ego's [center, size, yaw] in point-cloud coordinates."""
+        box = self.vehicle.bounding_box
+        vehicle_to_lidar = np.asarray(self._lidar_mount.get_inverse_matrix())
+        rotation = vehicle_to_lidar[:3, :3]
+        center = rotation @ [box.location.x, box.location.y, box.location.z] + vehicle_to_lidar[:3, 3]
+        forward = box.rotation.get_forward_vector()
+        heading = rotation @ [forward.x, forward.y, forward.z]
+        extent = box.extent
+        return np.array([center[0], -center[1], center[2],
+                         2 * extent.x, 2 * extent.y, 2 * extent.z,
+                         np.arctan2(-heading[1], heading[0])])
 
     def generate_lidar_bp(self, arg, world):
         """Generates a CARLA blueprint based on the script parameters"""
@@ -162,8 +184,56 @@ class lidar_carla:
         lidar_bp.set_attribute("points_per_second", str(arg["points_per_second"]))
         return lidar_bp
 
+    def _load_static_vehicle_boxes(self):
+        """Cache map vehicle geometry in world coordinates, not actor boxes."""
+        get_objects = getattr(self.carla_world, "get_environment_objects", None)
+        labels = getattr(carla, "CityObjectLabel", None)
+        rows = []
+        if get_objects is not None and labels is not None:
+            # Older CARLA releases expose a single Vehicles tag.
+            vehicle_tags = (
+                _STATIC_VEHICLE_LABELS if hasattr(labels, "Car") else (("Vehicles", 1),)
+            )
+            for name, class_id in vehicle_tags:
+                tag = getattr(labels, name, None)
+                if tag is None:
+                    continue
+                for obj in get_objects(tag):
+                    box = obj.bounding_box  # Unlike an actor box, this is already in world space.
+                    center, extent = box.location, box.extent
+                    forward = box.rotation.get_forward_vector()
+                    rows.append((
+                        center.x, center.y, center.z,
+                        2 * extent.x, 2 * extent.y, 2 * extent.z,
+                        forward.x, forward.y, forward.z, class_id,
+                    ))
+        boxes = np.asarray(rows, dtype=np.float64).reshape(-1, 10)
+        valid = np.isfinite(boxes).all(axis=1) & (boxes[:, 3:6] > 0).all(axis=1)
+        return boxes[valid]
+
+    def _static_ground_truth(self, lidar_transform):
+        if self._static_vehicle_boxes is None:
+            self._static_vehicle_boxes = self._load_static_vehicle_boxes()
+        boxes = self._static_vehicle_boxes
+        origin = lidar_transform.location
+        offsets = boxes[:, :3] - (origin.x, origin.y, origin.z)
+        max_range = float(self.lidar_para["range"])
+        boxes = boxes[np.sum(offsets ** 2, axis=1) < max_range ** 2]
+        if not len(boxes):
+            return np.empty((0, 8), dtype=boxes.dtype)
+
+        world_to_lidar = np.asarray(lidar_transform.get_inverse_matrix())
+        rotation = world_to_lidar[:3, :3]
+        centers = boxes[:, :3] @ rotation.T + world_to_lidar[:3, 3]
+        headings = boxes[:, 6:9] @ rotation.T
+        # Apply the same Y reflection as the point-cloud callback.
+        centers[:, 1] *= -1
+        yaw = np.arctan2(-headings[:, 1], headings[:, 0])
+        return np.column_stack((centers, boxes[:, 3:6], yaw, boxes[:, 9]))
+
     def _update_ground_truth(self) -> None:
         ground_truth = []
+        lidar_transform = self.lidar.get_transform()
 
         def rotate_yaw(points, yaw):
             theta = yaw
@@ -193,22 +263,21 @@ class lidar_carla:
 
         for npc in self.carla_world.get_actors().filter("*vehicle*"):
             if npc.id != self.vehicle.id:
-                dist = npc.get_transform().location.distance(
-                    self.lidar.get_transform().location
-                )
+                npc_transform = npc.get_transform()
+                dist = npc_transform.location.distance(lidar_transform.location)
 
                 if dist < 120:
                     # coordinate transformation bbox -> world -> lidar(ego vehicle)
                     bounding_box_loc = (
                         npc.bounding_box.location
-                        + npc.get_transform().location
-                        - self.lidar.get_transform().location
+                        + npc_transform.location
+                        - lidar_transform.location
                     )
                     bounding_box_lwh = npc.bounding_box.extent
                     bounding_box_rot = (
                         npc.bounding_box.rotation.yaw
-                        + npc.get_transform().rotation.yaw
-                        - self.lidar.get_transform().rotation.yaw
+                        + npc_transform.rotation.yaw
+                        - lidar_transform.rotation.yaw
                     )
 
                     boudning_box_np = np.zeros(8)
@@ -228,37 +297,37 @@ class lidar_carla:
 
                     boudning_box_np[0:3] = rotate_yaw(
                         boudning_box_np[0:3],
-                        np.radians(self.lidar.get_transform().rotation.yaw),
+                        np.radians(lidar_transform.rotation.yaw),
                     )
                     boudning_box_np[0:3] = rotate_pitch(
                         boudning_box_np[0:3],
-                        np.radians(-self.lidar.get_transform().rotation.pitch),
+                        np.radians(-lidar_transform.rotation.pitch),
                     )
                     boudning_box_np[1] = -boudning_box_np[1]
                     ground_truth.append(boudning_box_np)
 
-        if ground_truth.__len__() != 0:
+        ground_truth.extend(self._static_ground_truth(lidar_transform))
+        if ground_truth:
             self.ground_truth = np.stack(ground_truth)
         else:
             self.ground_truth = None
 
     def get_single_frame(self) -> np.array:
-        res = self.pcs_frames
+        scan = self._latest_scan
+        res = None if scan is None else scan[0]
+        self.last_scan_pose = None if scan is None else scan[1:3]
+        self.last_scan_frame = None if scan is None else scan[3]
         if self.need_gt:
             self._update_ground_truth()
-        # try:
-        #     res = self.pcs_frames.get(True, 1.0)
-        # except:
-        #     pass
         return res, self.ground_truth
 
     def _pcs_callback(self, point_cloud) -> None:
         data = np.copy(np.frombuffer(point_cloud.raw_data, dtype=np.dtype("f4")))
         data = data.reshape((-1, 4))
         data[:, 1] = -data[:, 1]
-        # data[:, 3] = 0
-        # self.pcs_frames.put(data)
-        self.pcs_frames = data
+        # Publish points, simulation timestamp, and sensor pose as one callback snapshot.
+        self._latest_scan = (data, point_cloud.timestamp, point_cloud.transform.get_matrix(),
+                             getattr(point_cloud, "frame", None))
 
         if self.pcs_cache:
             data.astype(np.float32).tofile("./.np_cache/carla_pcs.bin")
