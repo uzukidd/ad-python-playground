@@ -18,6 +18,7 @@ _DEFAULT_PORT = 8765
 _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
+    "/camera.js": ("camera.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -128,6 +129,31 @@ class _Handler(BaseHTTPRequestHandler):
         if target.path in _ASSETS:
             name, content_type = _ASSETS[target.path]
             self._reply(200, Path(__file__).with_name(name).read_bytes(), Content_Type=content_type)
+        elif target.path in ("/api/camera", "/api/cameras"):
+            names = tuple(self.preview._cameras)
+            payload = names if target.path == "/api/cameras" else next(iter(names), None)
+            self._reply(200, json.dumps(payload).encode("utf-8"),
+                        Content_Type="application/json; charset=utf-8")
+        elif target.path == "/api/camera/frame":
+            names = parse_qs(target.query, keep_blank_values=True).get("name")
+            camera = (next(iter(self.preview._cameras.values()), None) if names is None
+                      else self.preview._cameras.get(names[0]))
+            if camera is None:
+                self._reply(404)
+                return
+            try:
+                frame = camera.latest(self.headers.get("If-None-Match"))
+            except (ImportError, OSError, ValueError):
+                self._reply(503)
+                return
+            if frame is None:
+                self._reply(204)
+            else:
+                frame_id, etag, jpeg = frame
+                if jpeg is None:
+                    self._reply(304, ETag=etag)
+                else:
+                    self._reply(200, jpeg, Content_Type="image/jpeg", ETag=etag, X_Frame_Id=frame_id)
         elif target.path == "/api/channels":
             body = json.dumps(self.preview.channels).encode("utf-8")
             self._reply(
@@ -183,7 +209,8 @@ class WebPointCloudPreview:
     """Keep one point cloud and box snapshot per channel on a background server."""
 
     def __init__(self, channels, port=None, *, max_points=60_000, max_fps=10,
-                 reconstruct=None, ego_mesh=None, logger=None, confidence=None, tracking=False):
+                 reconstruct=None, ego_mesh=None, logger=None, confidence=None, tracking=False,
+                 camera=None, cameras=()):
         if max_points < 1 or max_fps <= 0:
             raise ValueError("max_points and max_fps must be positive")
         self.channels = tuple(dict.fromkeys(channels))
@@ -197,6 +224,11 @@ class WebPointCloudPreview:
         self._server = self._thread = None
         self._reconstruct = reconstruct
         self._tracking = tracking
+        camera_previews = ((camera,) if camera is not None else ()) + tuple(cameras)
+        self._cameras = {preview.name: preview for preview in camera_previews}
+        if len(self._cameras) != len(camera_previews):
+            raise ValueError("camera names must be unique")
+        self.camera_name = next(iter(self._cameras), None)
         self._ego_mesh_bytes = (
             b"" if ego_mesh is None else np.asarray(ego_mesh, dtype="<f4").tobytes()
         )

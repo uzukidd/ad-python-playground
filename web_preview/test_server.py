@@ -28,6 +28,64 @@ class WebPointCloudPreviewTests(unittest.TestCase):
         with response:
             return response.code, response.headers, response.read()
 
+    def test_camera_stream_is_optional_and_independent_of_lidar(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        from PIL import Image
+        from sensor_std.camera_std import CameraFrame
+        from web_preview.camera import CameraPreview
+
+        self.assertIsNone(json.loads(self.get("/api/camera")[2]))
+        self.assertEqual(self.get("/api/camera/frame")[0], 404)
+        sensor = Mock(config=SimpleNamespace(name="Front RGB"))
+        sensor.get_single_frame.return_value = None
+        preview = WebPointCloudPreview(["detector"], port=0, camera=CameraPreview(sensor))
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        self.assertEqual(json.loads(self.get("/api/camera")[2]), "Front RGB")
+        self.assertEqual(self.get("/api/camera/frame")[0], 204)
+        sensor.get_single_frame.return_value = CameraFrame(41, 2.0, 8, 8, b"\x00\x00\xff\xff" * 64)
+        code, headers, body = self.get("/api/camera/frame")
+        self.assertEqual((code, headers["Content-Type"], headers["X-Frame-Id"]), (200, "image/jpeg", "41"))
+        with Image.open(BytesIO(body)) as image:
+            self.assertEqual(image.size, (8, 8))
+            red, green, blue = image.getpixel((0, 0))
+            self.assertGreater(red, 250)
+            self.assertLess(max(green, blue), 5)
+        cached = {"If-None-Match": headers["ETag"]}
+        self.assertEqual(self.get("/api/camera/frame", cached)[0], 304)
+        self.assertEqual(self.get("/api/frame?channel=detector")[0], 204)
+        sensor.get_single_frame.return_value = sensor.get_single_frame.return_value._replace(frame_id=42)
+        code, headers, _ = self.get("/api/camera/frame", cached)
+        self.assertEqual((code, headers["X-Frame-Id"]), (200, "42"))
+
+    def test_select_camera_by_name_with_independent_frame_cache(self):
+        from types import SimpleNamespace
+
+        from sensor_std.camera_std import CameraFrame
+        from web_preview.camera import CameraPreview
+
+        def camera(name, pixel):
+            sensor = Mock(config=SimpleNamespace(name=name))
+            sensor.get_single_frame.return_value = CameraFrame(42, 2.1, 8, 8, pixel * 64)
+            return CameraPreview(sensor)
+
+        front = camera("CAM_FRONT", b"\x00\x00\xff\xff")
+        back = camera("CAM_BACK", b"\xff\x00\x00\xff")
+        preview = WebPointCloudPreview(["detector"], port=0, cameras=[front, back])
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        self.assertEqual(json.loads(self.get("/api/cameras")[2]), ["CAM_FRONT", "CAM_BACK"])
+        _, front_headers, front_jpeg = self.get("/api/camera/frame")
+        cached_front = {"If-None-Match": front_headers["ETag"]}
+        code, back_headers, back_jpeg = self.get("/api/camera/frame?name=CAM_BACK", cached_front)
+        self.assertEqual(code, 200)
+        self.assertEqual(back_headers["X-Frame-Id"], "42")
+        self.assertNotEqual(front_headers["ETag"], back_headers["ETag"])
+        self.assertNotEqual(front_jpeg, back_jpeg)
+        self.assertEqual(self.get("/api/camera/frame?name=CAM_UNKNOWN")[0], 404)
+
     def test_default_port_falls_back_but_explicit_port_does_not(self):
         with socket.socket() as listener:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

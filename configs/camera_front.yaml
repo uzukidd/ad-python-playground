@@ -1,0 +1,9 @@
+name: Front RGB
+width: 960
+height: 540
+fov: 90.0            # Horizontal field of view, degrees
+sensor_tick: 0.10    # Simulation seconds between captures (10 Hz)
+
+# CARLA vehicle-local coordinates: +x forward, +y right, +z up (meters).
+location: {x: 2.0, y: 0.0, z: 1.45}
+rotation: {pitch: 0.0, yaw: 0.0, roll: 0.0}

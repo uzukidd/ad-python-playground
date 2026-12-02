@@ -75,6 +75,11 @@ def parse_arguments():
         ),
     )
     argparser.add_argument(
+        "--camera-config",
+        metavar="YAML",
+        help="attach RGB cameras from a single-camera or rig YAML (requires --web-preview)",
+    )
+    argparser.add_argument(
         "--web-reconstruct",
         action="store_true",
         help="enable GCPR16 shape reconstruction for car detections in the browser preview",
@@ -99,6 +104,8 @@ def parse_arguments():
     args = argparser.parse_args()
     if args.web_preview_port is not None and not 0 <= args.web_preview_port <= 65535:
         argparser.error("--web-preview-port must be between 0 and 65535")
+    if args.camera_config and not args.web_preview:
+        argparser.error("--camera-config requires --web-preview")
     if args.web_reconstruct and not args.web_preview:
         argparser.error("--web-reconstruct requires --web-preview")
     if args.reconstruction_matrices_dir and not args.web_reconstruct:
@@ -195,6 +202,15 @@ def scene_rendering(
 
 def main(args):
     logger = create_logger()
+    camera_configs = ()
+    if args.camera_config:
+        from sensor_std import load_camera_configs
+
+        try:
+            camera_configs = load_camera_configs(args.camera_config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid camera config: {exc}") from exc
+
     client = carla_client(host=args.host, port=args.port, logger=logger)
     client.init_client()
     client.start_client()
@@ -241,6 +257,7 @@ def main(args):
 
     visualizers = None
     web_preview = None
+    cameras = []
     reconstruct = None
     ego_box = None
     timing_width = 0
@@ -280,11 +297,25 @@ def main(args):
                     reconstruct = reconstructor
                 except (ImportError, OSError, RuntimeError, ValueError) as e:
                     logger.warning("GCPR16 reconstruction unavailable; keeping Web preview: %s", e)
+            camera_previews = []
+            if camera_configs:
+                from sensor_std import camera_carla
+                from web_preview.camera import CameraPreview
+
+                for config in camera_configs:
+                    camera = camera_carla(client.carla_world, client.vehicle, config)
+                    cameras.append(camera)
+                    try:
+                        preview = CameraPreview(camera)
+                        camera.init_camera()
+                        camera_previews.append(preview)
+                    except (RuntimeError, ValueError, ImportError) as exc:
+                        logger.warning("RGB camera %s unavailable: %s", config.name, exc)
             initial_threshold = float(cfg.MODEL.POST_PROCESSING.SCORE_THRESH)
             web_preview = WebPointCloudPreview(
                 pcs_dataset.preview_channel, port=args.web_preview_port,
                 reconstruct=reconstruct, ego_mesh=ego_mesh, logger=logger,
-                confidence=initial_threshold, tracking=bool(trackers),
+                confidence=initial_threshold, tracking=bool(trackers), cameras=camera_previews,
             )
             try:
                 url = web_preview.start()
@@ -454,6 +485,11 @@ def main(args):
     finally:
         if web_preview is not None:
             web_preview.close()
+        for camera in reversed(cameras):
+            try:
+                camera.close()
+            except RuntimeError as exc:
+                logger.warning("Could not close RGB camera %s: %s", camera.config.name, exc)
         if visualizers:
             for vis in visualizers.values():
                 vis.destroy_window()

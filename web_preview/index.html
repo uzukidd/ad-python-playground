@@ -29,8 +29,15 @@
     #gt-labels .box-label { color: #71e999; transform: translate(-50%, 3px); }
     #pred-labels .box-label { color: #ffac56; transform: translate(-50%, calc(-100% - 3px)); }
     .hint { position: absolute; bottom: 12px; left: 14px; margin: 0; color: #829db3; pointer-events: none; }
+    #camera-panel { position: absolute; top: 12px; right: 14px; width: min(38vw, 520px); margin: 0; border: 1px solid #3b5066; border-radius: 6px; overflow: hidden; background: #111924; box-shadow: 0 3px 16px #06101a8c; }
+    #camera-panel img { display: block; width: 100%; max-height: 45vh; object-fit: contain; background: #080d15; }
+    #camera-panel img[hidden] { display: none; }
+    #camera-panel figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 6px 9px; }
+    #camera-status { color: #a9bfd3; }
+    @media (max-width: 650px) { #camera-panel { width: min(60vw, 340px); } }
   </style>
   <script src="/viewer.js" defer></script>
+  <script src="/camera.js" defer></script>
 </head>
 <body>
   <header>
@@ -41,6 +48,7 @@
       <label style="--layer-color: #71e999"><input id="show-gt" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>GT boxes</label>
       <label style="--layer-color: #ffac56"><input id="show-pred" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Predicted boxes</label>
       <label><input id="show-labels" type="checkbox" checked>Box labels</label>
+      <label id="camera-control" hidden><input id="show-camera" type="checkbox" checked>Camera</label>
       <label id="tracking-control" style="--layer-color: #29e2d1" hidden><input id="show-tracks" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>EKF trajectories</label>
       <label id="reconstruction-control" style="--layer-color: #aa90dc" hidden><input id="show-reconstruction" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Vehicle meshes</label>
     </div>
@@ -57,6 +65,10 @@
     <canvas id="viewer" aria-label="Interactive 3D point cloud"></canvas>
     <div id="box-labels"><div id="gt-labels"></div><div id="pred-labels"></div></div>
     <p class="hint">Drag to rotate · Right-drag or Shift-drag to pan · Scroll to zoom</p>
+    <figure id="camera-panel" hidden>
+      <figcaption><strong id="camera-name"></strong><select id="camera-select" aria-label="Camera view" hidden></select><span id="camera-status"></span></figcaption>
+      <img id="camera-image" alt="Live RGB camera feed" hidden>
+    </figure>
   </main>
 </body>
 </html>
