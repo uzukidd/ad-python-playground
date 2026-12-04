@@ -40,6 +40,12 @@
     #camera-panel figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 6px 9px; }
     #camera-status { color: #a9bfd3; }
     @media (max-width: 650px) { #camera-panel { width: min(60vw, 340px); } }
+    .camera-only #viewer, .camera-only .hint,
+    .camera-only #confidence-control, .camera-only #confidence-value,
+    .camera-only #top, .camera-only #reset, .camera-only label:has(#orthographic),
+    .camera-only .layers label:not(#camera-control) { display: none; }
+    .camera-only #camera-panel { position: relative; top: auto; right: auto; width: min(96%, 1100px); margin: 12px auto; }
+    .camera-only #camera-panel img { max-height: 78vh; }
   </style>
   <script src="/viewer.js" defer></script>
   <script src="/camera.js" defer></script>

@@ -2,6 +2,7 @@ from utils import *
 import carla
 
 from carla_control import carla_client
+from carla_control.environment import EnvironmentConfig
 
 # from utils.mods.post_processing import mono_label_distance_tracker, multi_classes_assemble_tracker
 import numpy as np
@@ -16,6 +17,11 @@ import pcdet.config
 
 import argparse
 from copy import deepcopy
+from itertools import repeat
+from pathlib import Path
+
+from sensor_std import LidarConfig
+from sensor_std.ground_truth import GroundTruthConfig, GroundTruthSource, boxes_in_lidar
 
 
 def parse_arguments():
@@ -73,6 +79,22 @@ def parse_arguments():
         help="attach RGB cameras from a single-camera or rig YAML (requires --web-preview)",
     )
     argparser.add_argument(
+        "--lidar-config",
+        metavar="YAML",
+        help="attach a LiDAR with this YAML (no LiDAR if omitted)",
+    )
+    argparser.add_argument(
+        "--env-config",
+        metavar="YAML",
+        help="set the CARLA map, weather, lighting and time of day (optional)",
+    )
+    argparser.add_argument(
+        "--gt-config",
+        metavar="YAML",
+        default=Path(__file__).resolve().parent / "configs" / "carla_gt.yaml",
+        help="shared ground-truth rules for preview and KITTI export (default: configs/carla_gt.yaml)",
+    )
+    argparser.add_argument(
         "--kitti-capture-config",
         metavar="YAML",
         help="enable local KITTI recording controls (requires --web-preview and --camera-config)",
@@ -117,6 +139,13 @@ def parse_arguments():
         argparser.error("--reconstruction-matrices-dir requires --web-reconstruct")
     if args.evaluate and not args.object_detect:
         argparser.error("--evaluate requires --object-detect")
+    if not args.lidar_config:
+        for flag, enabled in (
+            ("--preview", args.preview), ("--kitti-capture-config", args.kitti_capture_config),
+            ("--object-detect", args.object_detect), ("--web-reconstruct", args.web_reconstruct),
+        ):
+            if enabled:
+                argparser.error(f"{flag} requires --lidar-config")
     return args
 
 
@@ -171,14 +200,6 @@ def model_forwarding(model, idx, data_dict, score_threshold=None):
     return after_time - before_time, pred_dicts, final_boxes, final_scores, final_labels
 
 
-def carla_gt_labels(boxes):
-    if boxes is None or boxes.ndim != 2 or boxes.shape[1] < 8:
-        return None
-    # The CARLA LiDAR adapter writes fixed class IDs in column 7.
-    class_names = {1: "Car", 2: "Pedestrian", 3: "Cyclist"}
-    return [class_names.get(label, "Unknown") for label in boxes[:, 7]]
-
-
 def scene_rendering(
     idx,
     points,
@@ -209,6 +230,22 @@ def scene_rendering(
 
 def main(args):
     logger = create_logger()
+    lidar_config = None
+    if args.lidar_config:
+        try:
+            lidar_config = LidarConfig.load(args.lidar_config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid LiDAR config: {exc}") from exc
+    try:
+        env_config = EnvironmentConfig.load(args.env_config) if args.env_config else EnvironmentConfig()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Invalid environment config: {exc}") from exc
+    gt_config = None
+    if lidar_config is not None:
+        try:
+            gt_config = GroundTruthConfig.load(args.gt_config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid GT config: {exc}") from exc
     camera_configs = ()
     if args.camera_config:
         from sensor_std import load_camera_configs
@@ -230,30 +267,47 @@ def main(args):
             raise SystemExit(f"KITTI capture camera {capture_config.camera!r} is not in --camera-config")
 
     client = carla_client(host=args.host, port=args.port, logger=logger)
-    client.init_client()
-    client.start_client()
+    client.init_client(timeout=60.0 if env_config.map is not None else 10.0)
+    client.start_client(map_name=env_config.map)
+    try:
+        client.synchronize_client()
+        env_config.apply(client.carla_world)
+        client.launch_custom_scenario()
+        lidar = client.attach_lidar(lidar_config) if lidar_config is not None else None
+        run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger)
+    finally:
+        try:
+            if client.lidar_t is not None:
+                client.lidar_t.close()
+        finally:
+            client.close_client()
+        print("\nCarLA client closed!")
 
-    client.synchronize_client()
-    client.debug_luanch_test_1()
-    client.carla_world.tick()  # skip one frame to avoid the ego vehicle did not initialize properly
 
-    # client.connect_to_vehicle(args.rolename, noisy_lidar=args.noisy_lidar)
-
-    cfg = pcdet.config.cfg_from_yaml_file(args.config_filename, pcdet.config.cfg)
-    dataset_cfg = cfg.DATA_CONFIG
-    if not args.object_detect:
-        # Keep preview filters, but skip voxelization used only by the detector.
-        dataset_cfg = deepcopy(dataset_cfg)
-        for channel, processors in (dataset_cfg.DATA_PROCESSOR or {}).items():
-            dataset_cfg.DATA_PROCESSOR[channel] = [
-                step for step in processors if step["NAME"] != "transform_points_to_voxels"
-            ]
-    pcs_dataset = carla_point_cloud_dataset(
-        dataset_cfg=dataset_cfg,
-        logger=logger,
-        lidar=client.lidar_t,
-        class_names=cfg.CLASS_NAMES,
-    )
+def run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger):
+    initial_frame = client.carla_world.tick()  # Let the ego vehicle initialize.
+    gt_source = None
+    pcs_dataset = None
+    if lidar is not None:
+        gt_source = GroundTruthSource(client.carla_world, client.vehicle.id, gt_config)
+        cfg = pcdet.config.cfg_from_yaml_file(args.config_filename, pcdet.config.cfg)
+        dataset_cfg = cfg.DATA_CONFIG
+        if not args.object_detect:
+            # Keep preview filters, but skip voxelization used only by the detector.
+            dataset_cfg = deepcopy(dataset_cfg)
+            for channel, processors in (dataset_cfg.DATA_PROCESSOR or {}).items():
+                dataset_cfg.DATA_PROCESSOR[channel] = [
+                    step for step in processors if step["NAME"] != "transform_points_to_voxels"
+                ]
+        pcs_dataset = carla_point_cloud_dataset(
+            dataset_cfg=dataset_cfg,
+            logger=logger,
+            lidar=lidar,
+            class_names=cfg.CLASS_NAMES,
+        )
+    else:
+        logger.info("LiDAR disabled; pass --lidar-config to enable it")
+    preview_channels = pcs_dataset.preview_channel if pcs_dataset is not None else ()
 
     model = None
     if args.object_detect:
@@ -279,20 +333,21 @@ def main(args):
     web_preview = None
     cameras = []
     recorder = None
+    gt_frames = {}
     reconstruct = None
     ego_box = None
     timing_width = 0
     trackers = {}
     tracking_revision = None
-    gt_annos = {channel_name: [] for channel_name in pcs_dataset.preview_channel}
-    det_annos = {channel_name: [] for channel_name in pcs_dataset.preview_channel}
+    gt_annos = {channel_name: [] for channel_name in preview_channels}
+    det_annos = {channel_name: [] for channel_name in preview_channels}
     try:
         if args.preview:
             visualizers = {}
             with open("./assets/view_status.json", "r") as input_stream:
                 view_status = input_stream.read()
 
-            for channel_name in pcs_dataset.preview_channel:
+            for channel_name in preview_channels:
                 vis = o3d.visualization.Visualizer()
                 vis.create_window(window_name=channel_name, width=1920, height=1080)
                 visualizers[channel_name] = vis
@@ -304,15 +359,15 @@ def main(args):
             if model is not None:
                 from ekf_tracking import LidarTracking
 
-                trackers = {channel: LidarTracking() for channel in pcs_dataset.preview_channel}
-                ego_box = client.lidar_t.ego_box_in_lidar()
+                trackers = {channel: LidarTracking() for channel in preview_channels}
+                ego_box = lidar.ego_box_in_lidar()
             ego_mesh = None
             if args.web_reconstruct:
                 try:
                     from web_preview.reconstruction import VehicleShapeReconstructor
 
                     reconstructor = VehicleShapeReconstructor(args.reconstruction_matrices_dir)
-                    ego_geometry = ego_box if ego_box is not None else client.lidar_t.ego_box_in_lidar()
+                    ego_geometry = ego_box if ego_box is not None else lidar.ego_box_in_lidar()
                     ego_mesh = reconstructor.ego_mesh(ego_geometry)
                     ego_box = ego_geometry
                     reconstruct = reconstructor
@@ -343,12 +398,12 @@ def main(args):
                             raise SystemExit(f"KITTI capture camera {config.name!r} unavailable: {exc}") from exc
                         logger.warning("RGB camera %s unavailable: %s", config.name, exc)
             if recorder is not None:
-                client.lidar_t.on_scan = recorder.add_lidar
+                lidar.on_scan = recorder.add_lidar
             initial_threshold = (
                 float(model.model_cfg.POST_PROCESSING.SCORE_THRESH) if model is not None else None
             )
             web_preview = WebPointCloudPreview(
-                pcs_dataset.preview_channel, port=args.web_preview_port,
+                preview_channels, port=args.web_preview_port,
                 reconstruct=reconstruct, ego_mesh=ego_mesh, logger=logger,
                 confidence=initial_threshold, tracking=bool(trackers), cameras=camera_previews,
                 recorder=recorder,
@@ -363,16 +418,43 @@ def main(args):
                         "Try --web-preview-port 0 to select a free port."
                     ) from e
                 raise SystemExit(f"Cannot start Web preview on 127.0.0.1: {e}") from e
-            print(f"Web point cloud preview: {url}", flush=True)
+            print(f"Web preview: {url}", flush=True)
 
+        want_gt = lidar is not None and (args.preview or args.web_preview or args.evaluate)
+        if want_gt:
+            initial_boxes = gt_source.collect(initial_frame)
+            if initial_boxes is not None:
+                gt_frames[initial_frame] = initial_boxes
         with torch.no_grad():
-            for idx, data_series in enumerate(pcs_dataset):
+            data_stream = pcs_dataset if pcs_dataset is not None else repeat({})
+            for idx, data_series in enumerate(data_stream):
                 if client.vehicle.actor_state == carla.ActorState.Invalid:
                     raise replay_finished()
 
                 ticking_time, capture_frame = carla_ticking(client, idx, None)
-                if recorder is not None:
-                    recorder.add_world(client.carla_world, client.vehicle.id, capture_frame)
+                live_boxes, live_labels = None, None
+                if want_gt:
+                    boxes = gt_source.collect(capture_frame)
+                    if boxes is not None:
+                        gt_frames[capture_frame] = boxes
+                        if recorder is not None:
+                            recorder.add_ground_truth(capture_frame, boxes)
+                    for old_frame in tuple(gt_frames):
+                        if old_frame < capture_frame - 31:
+                            del gt_frames[old_frame]
+                    scan_pose = client.lidar_t.last_scan_pose
+                    if scan_pose is not None:
+                        live_boxes, live_labels = boxes_in_lidar(
+                            gt_frames.get(client.lidar_t.last_scan_frame), scan_pose[1],
+                        )
+                evaluation_boxes = None
+                if args.evaluate and live_boxes is not None:
+                    ids = {name: i for i, name in enumerate(cfg.CLASS_NAMES, 1)}
+                    class_ids = np.array([ids.get(name, 0) for name in live_labels])
+                    xmin, ymin, _, xmax, ymax, _ = dataset_cfg.POINT_CLOUD_RANGE
+                    x, y = live_boxes[:, :2].T
+                    keep = (class_ids > 0) & (x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax)
+                    evaluation_boxes = np.column_stack((live_boxes[keep], class_ids[keep]))
 
                 for channel_name, data_dict in data_series.items():
                     vis = visualizers.get(channel_name) if visualizers else None
@@ -381,7 +463,6 @@ def main(args):
                     forward_time, render_time = 0.0, 0.0
                     final_boxes, final_scores, final_labels = None, None, None
                     tracking_time = 0.0
-                    gt_boxes = data_dict.get("gt_boxes", None)
 
                     if data_dict["points"] is not None:
                         score_threshold, confidence_revision = (
@@ -407,11 +488,11 @@ def main(args):
                                 output_path=None,
                             )
 
-                            if channel_name in gt_annos:
+                            if args.evaluate and channel_name in gt_annos:
                                 gt_annos[channel_name].append(
                                     {
                                         "frame_id": data_dict["frame_id"],
-                                        "gt_boxes": data_dict.get("gt_boxes", None),
+                                        "gt_boxes": evaluation_boxes,
                                     }
                                 )
                                 det_annos[channel_name].extend(annos)
@@ -443,8 +524,8 @@ def main(args):
                                 channel_name,
                                 data_dict["frame_id"],
                                 data_dict["points"],
-                                gt_boxes=gt_boxes,
-                                gt_labels=carla_gt_labels(gt_boxes),
+                                gt_boxes=live_boxes,
+                                gt_labels=live_labels,
                                 pred_boxes=preview_prediction.get("boxes_lidar"),
                                 pred_labels=preview_prediction.get("name"),
                                 pred_scores=preview_prediction.get("score"),
@@ -465,7 +546,7 @@ def main(args):
                                 final_boxes,
                                 final_scores,
                                 final_labels,
-                                gt_boxes,
+                                live_boxes,
                             )
 
                         # render_time = time.perf_counter()
@@ -534,8 +615,6 @@ def main(args):
         if visualizers:
             for vis in visualizers.values():
                 vis.destroy_window()
-        client.close_client()
-        print("\nCarLA client closed!")
 
     if args.evaluate:
         print("start evaluation")

@@ -1,4 +1,4 @@
-name: Front RGB
+name: CAM_FRONT
 width: 960
 height: 540
 fov: 90.0            # Horizontal field of view, degrees

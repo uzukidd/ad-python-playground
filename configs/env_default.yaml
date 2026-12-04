@@ -1,0 +1,14 @@
+# Set a map name from CARLA's available maps; null keeps the currently loaded map.
+map: Town10HD_Opt                  # e.g. Town10HD_Opt
+# Town10HD_Opt
+# EmptyMap
+# Town12
+# Town15
+weather_preset: ClearNoon  # CARLA WeatherParameters preset; null keeps the current weather
+# Optional CARLA weather field overrides, applied after the preset and time_of_day.
+weather: {}                # e.g. {cloudiness: 75.0, precipitation: 30.0, wetness: 50.0}
+# Fixed approximate sun position, not a simulated clock. Quote the 24-hour value.
+time_of_day: null          # e.g. "18:30"; null keeps sun angles from weather
+# null leaves automatic lighting unchanged, or disables it when lights are overridden.
+day_night_cycle: null
+lights: {}                 # e.g. {street: true, building: true, other: false}

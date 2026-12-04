@@ -11,8 +11,9 @@ import numpy as np
 from PIL import Image
 
 from kitti_capture import CaptureConfig, KittiRecorder
-from kitti_capture.geometry import ActorBox, actor_boxes, camera_matrix, intrinsics, labels
+from kitti_capture.geometry import camera_matrix, intrinsics, labels
 from sensor_std.camera_std import CameraFrame
+from sensor_std.ground_truth import GroundTruthBox, GroundTruthConfig, GroundTruthSource, actor_boxes, boxes_in_lidar
 
 
 class KittiCaptureTests(unittest.TestCase):
@@ -22,7 +23,7 @@ class KittiCaptureTests(unittest.TestCase):
         self.root = Path(temp.name)
 
     def recorder(self, **kwargs):
-        config = CaptureConfig(self.root, (("Car", ("vehicle.*",)),), **kwargs)
+        config = CaptureConfig(self.root, **kwargs)
         recorder = KittiRecorder(config, 90.0, logging.getLogger(__name__))
         self.addCleanup(recorder.close)
         return recorder
@@ -42,15 +43,12 @@ class KittiCaptureTests(unittest.TestCase):
 
     @staticmethod
     def sample_world(recorder, frame_id):
-        snapshot = SimpleNamespace(frame=frame_id, find=lambda _: None)
-        world = SimpleNamespace(get_snapshot=lambda: snapshot, get_actors=lambda: [])
         pose = np.eye(4)
         pose[:3, 3] = (10, 1, 0)
-        with patch("kitti_capture.recorder.actor_boxes", return_value=[ActorBox("Cyclist", pose, np.array([1, .5, .8]))]):
-            recorder.add_world(world, 1, frame_id)
+        recorder.add_ground_truth(frame_id, (GroundTruthBox("Cyclist", pose, np.array([1, .5, .8])),))
 
     def test_default_rules_match_blueprint_ids_in_order(self):
-        config = CaptureConfig.load(Path(__file__).parents[1] / "configs/kitti_capture.yaml")
+        config = GroundTruthConfig.load(Path(__file__).parents[1] / "configs/carla_gt.yaml")
         self.assertEqual(config.label_for("vehicle.bh.crossbike"), "Cyclist")
         self.assertEqual(config.label_for("vehicle.tesla.model3"), "Car")
         self.assertEqual(config.label_for("walker.pedestrian.0001"), "Pedestrian")
@@ -67,11 +65,56 @@ class KittiCaptureTests(unittest.TestCase):
         snapshot = SimpleNamespace(find=lambda _: SimpleNamespace(
             get_transform=lambda: carla.Transform(carla.Location(x=10)),
         ))
-        config = CaptureConfig(self.root, (("Cyclist", ("vehicle.*.crossbike",)),))
-        boxes = actor_boxes(SimpleNamespace(get_actors=lambda: actors), snapshot, 1, config)
+        config = GroundTruthConfig(classes=(("Cyclist", ("vehicle.*.crossbike",)),))
+        boxes = list(actor_boxes(SimpleNamespace(get_actors=lambda: actors), snapshot, 1, config))
         self.assertEqual([b.label for b in boxes], ["Cyclist"])
         np.testing.assert_allclose(boxes[0].pose[:3, 3], [11, 0, .7], atol=1e-6)
         np.testing.assert_allclose(boxes[0].pose[:3, 0], [0, 1, 0], atol=1e-6)
+
+    def test_shared_gt_uses_configured_labels_without_recording(self):
+        import carla
+
+        config = GroundTruthConfig(classes=(("Walker", ("walker.pedestrian.*",)),
+                                            ("Crossbike", ("vehicle.*.crossbike",))), max_distance=20)
+        bbox = carla.BoundingBox(carla.Location(z=0.8), carla.Vector3D(0.2, 0.3, 0.8))
+        actors = [SimpleNamespace(id=i, type_id=name, bounding_box=bbox) for i, name in (
+            (1, "vehicle.bh.crossbike"), (2, "walker.pedestrian.0001"),
+            (3, "vehicle.bh.crossbike"), (4, "vehicle.tesla.model3"), (5, "walker.pedestrian.0002"),
+        )]
+        locations = {1: carla.Location(), 5: carla.Location(x=25)}
+        snapshot = SimpleNamespace(frame=9, find=lambda identifier: SimpleNamespace(
+            get_transform=lambda: carla.Transform(locations.get(identifier, carla.Location(x=10, y=3))),
+        ))
+        world = SimpleNamespace(get_snapshot=lambda: snapshot, get_actors=lambda: actors)
+        source = GroundTruthSource(world, 1, config)
+        self.assertIsNone(source.collect(8))
+        world_boxes = source.collect(9)
+        lidar_pose = carla.Transform(carla.Location(x=1, y=2)).get_matrix()
+        boxes, names = boxes_in_lidar(world_boxes, lidar_pose)
+        self.assertEqual(names, ["Walker", "Crossbike"])
+        np.testing.assert_allclose(boxes, [[9, -1, .8, .4, .6, 1.6, 0]] * 2, atol=1e-6)
+        rows = labels(world_boxes, intrinsics(100, 60, 90), camera_matrix(np.eye(4)), 100, 60, 0)
+        self.assertEqual([row.split()[0] for row in rows], names)
+        self.assertFalse((self.root / "training").exists())
+
+    def test_merges_map_components_but_not_separate_parked_cars(self):
+        import carla
+        from sensor_std.ground_truth import environment_boxes
+
+        tag_name = "Car" if hasattr(carla.CityObjectLabel, "Car") else "Vehicles"
+        config = GroundTruthConfig(environment_classes=(("Car", (tag_name,)),))
+
+        def component(identifier, name, x):
+            box = carla.BoundingBox(carla.Location(x=x), carla.Vector3D(2, 1, .5))
+            return SimpleNamespace(id=identifier, name=name, bounding_box=box)
+
+        objects = [component(1, "Parked_A_SM_0", 10), component(2, "Parked_A_SM_1", 10.5),
+                   component(3, "Parked_B_SM_0", 11)]
+        world = SimpleNamespace(get_environment_objects=lambda _: objects)
+        merged, neighbor = environment_boxes(world, config)
+        np.testing.assert_allclose(merged.pose[:3, 3], [10.25, 0, 0])
+        np.testing.assert_allclose(merged.half, [2.25, 1, .5])
+        np.testing.assert_allclose(neighbor.pose[:3, 3], [11, 0, 0])
 
     def test_writes_standard_kitti_layout_for_matching_frame_only(self):
         recorder = self.recorder(max_frames=1)
@@ -110,7 +153,7 @@ class KittiCaptureTests(unittest.TestCase):
 
     def test_config_validates_interval_and_supports_legacy_stride(self):
         path = self.root / "capture.yaml"
-        base = "output_dir: out\nclasses: {Car: ['vehicle.*']}\n"
+        base = "output_dir: out\n"
         path.write_text(base, encoding="utf-8")
         self.assertEqual(CaptureConfig.load(path).sample_interval_seconds, 0.10)
         path.write_text(base + "frame_stride: 3\n", encoding="utf-8")
@@ -121,7 +164,7 @@ class KittiCaptureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sample_interval_seconds"):
                     CaptureConfig.load(path)
 
-    def test_stop_flushes_accepted_frame_and_restart_has_separate_output(self):
+    def test_stop_flushes_accepted_frame_and_restart_appends_to_same_output(self):
         recorder = self.recorder()
         started = recorder.start()
         entered, release = Event(), Event()
@@ -145,8 +188,51 @@ class KittiCaptureTests(unittest.TestCase):
             release.set()
             self.assertEqual(self.wait_state(recorder, "stopped")["saved"], 1)
         restarted = recorder.start()
-        self.assertNotEqual(started["output"], restarted["output"])
-        self.assertEqual(recorder.stop()["saved"], 0)
+        self.assertEqual(started["output"], str(self.root))
+        self.assertEqual(restarted["output"], started["output"])
+        self.assertEqual(restarted["saved"], 0)
+        self.sample_camera(recorder, 31)
+        self.sample_world(recorder, 31)
+        recorder.add_lidar((np.ones((1, 4)), 1.0, np.eye(4), 31))
+        recorder.stop()
+        self.assertEqual(self.wait_state(recorder, "stopped")["saved"], 1)
+        self.assertEqual((self.root / "ImageSets/train.txt").read_text().splitlines(), ["000000", "000001"])
+        for sample_id, expected in (("000000", 0), ("000001", 1)):
+            np.testing.assert_equal(np.fromfile(self.root / f"training/velodyne/{sample_id}.bin", dtype="<f4"),
+                                    np.full(4, expected))
+
+    def test_existing_dataset_resumes_after_highest_id_without_rewriting_old_entries(self):
+        first = self.recorder()
+        first.start()
+        first.stop()
+        first.close()
+        cloud = self.root / "training/velodyne/000012.bin"
+        cloud.write_bytes(b"existing cloud")
+        split = self.root / "ImageSets/train.txt"
+        split.write_bytes(b"000004\r\n000009")
+
+        recorder = self.recorder(max_frames=1)
+        self.assertEqual(recorder.start()["saved"], 0)
+        self.sample_camera(recorder, 40)
+        self.sample_world(recorder, 40)
+        recorder.add_lidar((np.zeros((1, 4)), 1.0, np.eye(4), 40))
+        self.assertEqual(self.wait_state(recorder, "completed")["saved"], 1)
+        self.assertEqual(cloud.read_bytes(), b"existing cloud")
+        self.assertTrue((self.root / "training/image_2/000013.png").is_file())
+        self.assertEqual(split.read_bytes(), b"000004\r\n000009\n000013\n")
+
+    def test_write_collision_never_overwrites_or_removes_existing_file(self):
+        recorder = self.recorder()
+        recorder.start()
+        cloud = self.root / "training/velodyne/000000.bin"
+        cloud.write_bytes(b"existing cloud")
+        frame = {"camera": CameraFrame(50, 1.0, 1, 1, b"\x00\x00\x00\xff", np.eye(4)),
+                 "lidar": (np.zeros((1, 4)), np.eye(4)), "boxes": []}
+        with self.assertRaises(FileExistsError):
+            recorder._write_sample(self.root, 0, frame)
+        self.assertEqual(cloud.read_bytes(), b"existing cloud")
+        self.assertFalse((self.root / "training/image_2/000000.png").exists())
+        self.assertEqual((self.root / "ImageSets/train.txt").read_bytes(), b"")
 
     def test_projection_drops_out_of_view_boxes_and_clips_truncation(self):
         half = np.array([1, 1, 1])
@@ -154,8 +240,8 @@ class KittiCaptureTests(unittest.TestCase):
         for xyz in ((10, 9, 0), (10, 100, 0), (-10, 0, 0)):
             pose = np.eye(4)
             pose[:3, 3] = xyz
-            boxes.append(ActorBox("Car", pose, half))
-        rows = labels(boxes, intrinsics(100, 60, 90), camera_matrix(np.eye(4)), 100, 60, 200, 0)
+            boxes.append(GroundTruthBox("Car", pose, half))
+        rows = labels(boxes, intrinsics(100, 60, 90), camera_matrix(np.eye(4)), 100, 60, 0)
         self.assertEqual(len(rows), 1)
         row = rows[0].split()
         self.assertGreater(float(row[1]), 0)

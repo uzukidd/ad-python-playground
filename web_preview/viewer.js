@@ -83,7 +83,7 @@ function meshShades(vertices) {
   return shades;
 }
 
-function run() {
+function run(channels, response) {
   const gl = canvas.getContext("webgl");
   if (!gl) throw new Error("WebGL is unavailable. Check browser graphics settings.");
 
@@ -533,34 +533,37 @@ function run() {
     }
   }
 
-  async function connect() {
-    try {
-      const response = await fetch("/api/channels", {cache: "no-store"});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const channels = await response.json();
-      if (!channels.length) {
-        status.textContent = "No preview channels configured.";
-        return;
-      }
-      for (const name of channels) channel.add(new Option(name, name));
-      document.querySelector("#channel-control").hidden = channels.length < 2;
-      reconstructionEnabled = response.headers.get("X-Recon-Enabled") === "1";
-      reconstructionControl.hidden = !reconstructionEnabled;
-      showReconstruction.checked = reconstructionEnabled;
-      trackingControl.hidden = response.headers.get("X-Tracking-Enabled") !== "1";
-      syncConfidence(response);
-      poll();
-    } catch (error) {
-      status.textContent = `Could not load preview channels (${error.message}); retrying…`;
-      setTimeout(connect, 1000);
-    }
+  for (const name of channels) channel.add(new Option(name, name));
+  document.querySelector("#channel-control").hidden = channels.length < 2;
+  reconstructionEnabled = response.headers.get("X-Recon-Enabled") === "1";
+  reconstructionControl.hidden = !reconstructionEnabled;
+  showReconstruction.checked = reconstructionEnabled;
+  trackingControl.hidden = response.headers.get("X-Tracking-Enabled") !== "1";
+  syncConfidence(response);
+  poll();
+}
+
+async function connect() {
+  let response, channels;
+  try {
+    response = await fetch("/api/channels", {cache: "no-store"});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    channels = await response.json();
+  } catch (error) {
+    status.textContent = `Could not load preview channels (${error.message}); retrying…`;
+    setTimeout(connect, 1000);
+    return;
   }
-
-  connect();
+  if (!channels.length) {
+    document.body.classList.add("camera-only");
+    status.textContent = "LiDAR not enabled.";
+    return;
+  }
+  try {
+    run(channels, response);
+  } catch (error) {
+    status.textContent = error.message;
+  }
 }
 
-try {
-  run();
-} catch (error) {
-  status.textContent = error.message;
-}
+connect();

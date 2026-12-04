@@ -1,0 +1,12 @@
+# GT for both live preview and KITTI export. First matching Actor rule wins.
+max_distance: 70.0  # Meters from ego to the center of a box
+classes:
+  Cyclist: ['vehicle.*.crossbike', 'vehicle.*.century', 'vehicle.*.omafiets']
+  Pedestrian: ['walker.pedestrian.*']
+  Car: ['vehicle.*']
+
+# Static map objects use CARLA CityObjectLabel names, not Actor blueprint globs.
+# Set to {} to capture only live Actors. Mesh components of the same map object are merged.
+environment_classes:
+  Car: [Car, Truck, Bus, Vehicles]
+  Cyclist: [Bicycle, Motorcycle]

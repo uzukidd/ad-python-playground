@@ -120,7 +120,10 @@ class lidar_carla:
         need_gt=False,
         pcs_cache=False,
         pcs_frames_cache=1,
+        *,
+        config=None,
     ) -> None:
+        self.config = config
         self._latest_scan = None
         self.on_scan = None
         self.last_scan_pose = None
@@ -139,15 +142,36 @@ class lidar_carla:
         self.pcs_cache = pcs_cache
 
     def init_lidar(self):
-        lidar_bp = self.generate_lidar_bp(self.lidar_para, self.carla_world)
-
-        user_offset = carla.Location(0.0, 0.0, 0.0)
-        self._lidar_mount = carla.Transform(carla.Location(x=-0.5, z=1.8) + user_offset)
+        if self.config is None:
+            lidar_bp = self.generate_lidar_bp(self.lidar_para, self.carla_world)
+            self._lidar_mount = carla.Transform(carla.Location(x=-0.5, z=1.8))
+        else:
+            fixed_delta = self.carla_world.get_settings().fixed_delta_seconds
+            lidar_bp = self.carla_world.get_blueprint_library().find("sensor.lidar.ray_cast")
+            for name, value in self.config.attributes(fixed_delta).items():
+                lidar_bp.set_attribute(name, value)
+            self._lidar_mount = carla.Transform(
+                carla.Location(**self.config.location), carla.Rotation(**self.config.rotation),
+            )
 
         self.lidar = self.carla_world.spawn_actor(
-            lidar_bp, self._lidar_mount, attach_to=self.vehicle
+            lidar_bp, self._lidar_mount, attach_to=self.vehicle,
+            attachment_type=carla.AttachmentType.Rigid,
         )
-        self.lidar.listen(self._pcs_callback)
+        try:
+            self.lidar.listen(self._pcs_callback)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        actor, self.lidar = self.lidar, None
+        self.on_scan = None
+        if actor is not None and actor.is_alive:
+            try:
+                actor.stop()
+            finally:
+                actor.destroy()
 
     def ego_box_in_lidar(self):
         """Return the rigidly attached ego's [center, size, yaw] in point-cloud coordinates."""

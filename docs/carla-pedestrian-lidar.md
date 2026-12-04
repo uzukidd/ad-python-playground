@@ -1,0 +1,13 @@
+# CARLA pedestrian LiDAR returns
+
+[中文版](#中文版)
+
+On Town01–05 and Town10HD, starting `controller.ai.walker` in the client-side navigation path disables walker collision in [CARLA 0.9.16 source](https://github.com/carla-simulator/carla/blob/0.9.16/LibCarla/source/carla/client/WalkerAIController.cpp#L18-L31). That can leave RGB and actor bounding boxes intact while ray-cast sensors miss the walker. [Upstream issue #7092](https://github.com/carla-simulator/carla/issues/7092) reports the regression in 0.9.15 and working live walkers in 0.9.14; [issue #10068](https://github.com/carla-simulator/carla/issues/10068) reproduces it for regular LiDAR and ray casts. This is consistent with our local 0.9.16 capture (0 of 201 pedestrian boxes contained LiDAR points, vs. 203 of 225 car boxes).
+
+**Recommended upgrade: [CARLA 1.0 (UE 5.8)](https://github.com/carla-simulator/carla/releases/tag/1.0)**, with the matching Python API (Python 3.11 wheel for this project). The official release lists the fix and provides a Windows 11 package. [PR #10272](https://github.com/carla-simulator/carla/pull/10272) keeps walkers visible to ray queries; the [release smoke test](https://github.com/carla-simulator/carla/blob/1.0/PythonAPI/test/smoke/test_walker_navigation.py#L149-L180) checks semantic LiDAR hits by Actor ID. Validate a short fresh capture before appending to data collected with 0.9.16; updating the simulator cannot repair existing scans. If pinned to UE4, test [the community collision workaround](https://github.com/carla-simulator/carla/issues/7092#issuecomment-1982964124) separately, as it changes walker behavior and performance.
+
+## 中文版
+
+在 Town01–05 和 Town10HD 的客户端导航路径上，[CARLA 0.9.16 源码](https://github.com/carla-simulator/carla/blob/0.9.16/LibCarla/source/carla/client/WalkerAIController.cpp#L18-L31)中的 `controller.ai.walker.start()` 会关闭行人碰撞。RGB 和 Actor 真值框仍可见，射线传感器却可能穿过行人。[上游 #7092](https://github.com/carla-simulator/carla/issues/7092)记录了 0.9.15 出现该回归，0.9.14 的实时行人正常；[#10068](https://github.com/carla-simulator/carla/issues/10068)复现了普通 LiDAR 和射线查询的问题。这与本地 0.9.16 样本一致：201 个行人框中均无点，225 个车辆框有 203 个含点。
+
+**建议升级到 [CARLA 1.0（UE 5.8）](https://github.com/carla-simulator/carla/releases/tag/1.0)**，并使用配套 Python API（本项目用 Python 3.11 wheel）。官方发行说明列出了该修复，并提供 Windows 11 包。[PR #10272](https://github.com/carla-simulator/carla/pull/10272)保留行人对传感器射线的响应；[正式版冒烟测试](https://github.com/carla-simulator/carla/blob/1.0/PythonAPI/test/smoke/test_walker_navigation.py#L149-L180)按 Actor ID 验证语义 LiDAR 命中。建议先单独试采，再决定是否合并数据；升级不会补回已有点云里的缺失回波。如果必须保留 UE4，可单独试验[社区碰撞变通方案](https://github.com/carla-simulator/carla/issues/7092#issuecomment-1982964124)，它可能改变行人行为和性能。

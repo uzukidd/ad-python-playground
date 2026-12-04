@@ -1,10 +1,65 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 
-from sensor_std import lidar_std
+from sensor_std import LidarConfig, lidar_std
+
+
+class CarlaLidarConfigTests(unittest.TestCase):
+    def test_default_yaml_preserves_lidar_settings(self):
+        config = LidarConfig.load(Path(__file__).resolve().parents[1] / "configs" / "lidar_default.yaml")
+        self.assertEqual(config, LidarConfig(rotation={"pitch": 0.0, "yaw": 0.0, "roll": 0.0}))
+        self.assertEqual(config.attributes(0.05)["rotation_frequency"], "20.0")
+        self.assertEqual(config.attributes(0.10)["rotation_frequency"], "10.0")
+        self.assertNotIn("dropoff_general_rate", config.attributes(0.05))
+
+    def test_invalid_yaml_settings(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "lidar.yaml"
+            for text, field in (("channels: 1.5", "channels"), ("upper_fov: -30", "FOV"),
+                                ("rotation_frequency: 0", "rotation_frequency"),
+                                ("location: {pitch: 2}", "location"), ("unknown: 1", "unknown")):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, field):
+                        LidarConfig.load(path)
+
+    @unittest.skipUnless(hasattr(lidar_std, "carla"), "CARLA Python package is required")
+    def test_lidar_uses_yaml_mount_and_blueprint_attributes(self):
+        carla = lidar_std.carla
+        world, vehicle = Mock(), Mock()
+        world.get_settings.return_value.fixed_delta_seconds = 0.05
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "lidar.yaml"
+            path.write_text(
+                "channels: 32\nrotation_frequency: 12.5\nsensor_tick: 0.1\n"
+                "location: {x: 1.0, z: 2.1}\nrotation: {yaw: 90.0}\n"
+                "noise_stddev: 0.0\ndropoff_general_rate: 0.0\natmosphere_attenuation_rate: 0.005\n",
+                encoding="utf-8",
+            )
+            sensor = lidar_std.lidar_carla(world, vehicle, config=LidarConfig.load(path))
+        sensor.init_lidar()
+        find = world.get_blueprint_library.return_value.find
+        find.assert_called_once_with("sensor.lidar.ray_cast")
+        attributes = dict(call.args for call in find.return_value.set_attribute.call_args_list)
+        self.assertEqual(attributes["channels"], "32")
+        self.assertEqual(attributes["rotation_frequency"], "12.5")
+        self.assertEqual(attributes["sensor_tick"], "0.1")
+        self.assertEqual(attributes["noise_stddev"], "0.0")
+        self.assertEqual(attributes["dropoff_general_rate"], "0.0")
+        self.assertEqual(attributes["atmosphere_attenuation_rate"], "0.005")
+        mount = world.spawn_actor.call_args.args[1]
+        self.assertEqual(mount.location.x, 1.0)
+        self.assertAlmostEqual(mount.location.z, 2.1, places=5)
+        self.assertAlmostEqual(mount.rotation.yaw, 90.0, places=5)
+        self.assertEqual(world.spawn_actor.call_args.kwargs, {
+            "attach_to": vehicle, "attachment_type": carla.AttachmentType.Rigid,
+        })
+        world.spawn_actor.return_value.listen.assert_called_once_with(sensor._pcs_callback)
 
 
 @unittest.skipUnless(hasattr(lidar_std, "carla"), "CARLA Python package is required")

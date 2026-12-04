@@ -27,9 +27,12 @@ class carla_client:
         self.carla_client = carla.Client(self.host, self.port)
         self.carla_client.set_timeout(timeout)
 
-    def start_client(self) -> None:
-        # self.carla_world = self.carla_client.load_world('Town10HD_Opt')
+    def start_client(self, map_name=None) -> None:
         self.carla_world = self.carla_client.get_world()
+        if map_name is not None:
+            current_map = self.carla_world.get_map().name
+            if map_name not in (current_map, current_map.rsplit("/", 1)[-1]):
+                self.carla_world = self.carla_client.load_world(map_name)
 
     def debug_luanch_test_1(
         self,
@@ -66,6 +69,31 @@ class carla_client:
             self.carla_world, self.vehicle, pcs_cache=False, need_gt=True
         )
         self.lidar_t.init_lidar()
+
+    def launch_custom_scenario(self) -> None:
+        """Spawn the ego vehicle; sensors are attached separately."""
+        blueprint_library = self.carla_world.get_blueprint_library()
+        vehicle_bp = blueprint_library.filter("model3")[0]
+        vehicle_transform = self.carla_world.get_map().get_spawn_points()
+        # vehicle_transform_z = np.array(
+        #     [tr.location.z for tr in vehicle_transform])
+        # hignest_point_idx = np.argmax(vehicle_transform_z)
+        vehicle_transform = vehicle_transform
+        pos_idx = np.random.randint(0, vehicle_transform.__len__())
+        print(
+            f"The ego vehicle has been spawned at position \t{pos_idx}/\t{vehicle_transform.__len__()}"
+        )
+        vehicle_transform = vehicle_transform[pos_idx]
+
+        self.vehicle = self.carla_world.spawn_actor(vehicle_bp, vehicle_transform)
+        self.vehicle.set_autopilot(True)
+
+    def attach_lidar(self, config):
+        """Attach the optional configured LiDAR to the spawned ego vehicle."""
+        sensor = lidar_carla(self.carla_world, self.vehicle, config=config)
+        sensor.init_lidar()
+        self.lidar_t = sensor
+        return sensor
 
     def replay_file(self, recorder_filename):
         self.carla_client.replay_file(recorder_filename, 0.0, 0.0, 0, False)

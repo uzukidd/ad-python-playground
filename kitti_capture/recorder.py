@@ -1,13 +1,31 @@
 """Collect matching simulation frames and write KITTI samples off the tick thread."""
 
-from datetime import datetime
+from contextlib import ExitStack
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
-from uuid import uuid4
 
 import numpy as np
 
-from .geometry import actor_boxes, calibration, camera_matrix, intrinsics, labels
+from .geometry import calibration, camera_matrix, intrinsics, labels
+
+
+_SAMPLE_FILES = {"image_2": ".png", "velodyne": ".bin", "calib": ".txt", "label_2": ".txt"}
+_TRAIN_INDEX = "ImageSets/train.txt"
+
+
+def _next_sample_index(output):
+    """Reserve IDs from existing files (including incomplete samples) and the split index."""
+    highest = -1
+    for folder, suffix in _SAMPLE_FILES.items():
+        for path in (output / "training" / folder).glob(f"*{suffix}"):
+            if path.stem.isascii() and path.stem.isdecimal():
+                highest = max(highest, int(path.stem))
+    with (output / _TRAIN_INDEX).open("rb") as stream:
+        for line in stream:
+            stem = line.strip()
+            if stem.isdigit():
+                highest = max(highest, int(stem))
+    return highest + 1
 
 
 class KittiRecorder:
@@ -22,6 +40,7 @@ class KittiRecorder:
         self._last = -1
         self._last_timestamp = None
         self._saved = 0
+        self._next_index = 0
         self._pending = 0
         self._state = "idle"
         self._output = None
@@ -42,11 +61,13 @@ class KittiRecorder:
         with self._lock:
             if self._closed or self._state in ("recording", "stopping"):
                 raise ValueError("capture is busy or closed")
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output = self.config.output_dir / f"capture_{stamp}_{uuid4().hex[:8]}"
-            for dirname in ("training/image_2", "training/velodyne", "training/calib", "training/label_2", "ImageSets"):
-                (output / dirname).mkdir(parents=True, exist_ok=True)
-            (output / "ImageSets/train.txt").touch()
+            output = self.config.output_dir
+            for folder in _SAMPLE_FILES:
+                (output / "training" / folder).mkdir(parents=True, exist_ok=True)
+            (output / "ImageSets").mkdir(parents=True, exist_ok=True)
+            with (output / _TRAIN_INDEX).open("ab"):
+                pass
+            self._next_index = _next_sample_index(output)
             self._output, self._state, self._error = output, "recording", None
             self._frames.clear()
             self._newest = self._last = -1
@@ -61,12 +82,11 @@ class KittiRecorder:
                 self._frames.clear()
             return self._status()
 
-    def _add(self, frame_id, kind, value, *, output=None):
+    def _add(self, frame_id, kind, value):
         if frame_id is None:
             return
         with self._lock:
-            if (self._state != "recording" or frame_id <= self._last
-                    or (output is not None and output != self._output)):
+            if self._state != "recording" or frame_id <= self._last:
                 return
             self._newest = max(self._newest, frame_id)
             oldest = self._newest - 31
@@ -108,15 +128,9 @@ class KittiRecorder:
         if frame.pose is not None:
             self._add(frame.frame_id, "camera", frame)
 
-    def add_world(self, world, ego_id, frame_id):
-        with self._lock:
-            if self._state != "recording":
-                return
-            output = self._output
-        snapshot = world.get_snapshot()
-        if snapshot.frame == frame_id:
-            boxes = actor_boxes(world, snapshot, ego_id, self.config)
-            self._add(frame_id, "boxes", boxes, output=output)
+    def add_ground_truth(self, frame_id, boxes):
+        """Accept externally collected world-space boxes for this simulator frame."""
+        self._add(frame_id, "boxes", boxes)
 
     def _write_sample(self, output, index, frame):
         from PIL import Image
@@ -125,30 +139,36 @@ class KittiRecorder:
         points, pose = frame["lidar"]
         k = intrinsics(camera.width, camera.height, self.camera_fov)
         view = camera_matrix(camera.pose)
-        rows = labels(frame["boxes"], k, view, camera.width, camera.height,
-                      self.config.max_distance, self.config.occlusion)
+        rows = labels(frame["boxes"], k, view, camera.width, camera.height, self.config.occlusion)
         if not rows and not self.config.include_empty:
             return False
 
         stem = f"{index:06d}"
-        training = output / "training"
-        files = [training / name for name in (
-            f"image_2/{stem}.png", f"velodyne/{stem}.bin", f"calib/{stem}.txt", f"label_2/{stem}.txt",
-        )]
-        temporary = [path.with_suffix(path.suffix + ".tmp") for path in files]
+        created = []
         try:
-            Image.frombytes("RGB", (camera.width, camera.height), camera.bgra, "raw", "BGRX").save(
-                temporary[0], format="PNG",
-            )
-            np.asarray(points, dtype="<f4").tofile(str(temporary[1]))
-            temporary[2].write_text(calibration(k, view, pose), encoding="ascii")
-            temporary[3].write_text("".join(rows), encoding="ascii")
-            for src, dst in zip(temporary, files):
-                src.replace(dst)
-            with (output / "ImageSets/train.txt").open("a", encoding="ascii") as stream:
-                stream.write(stem + "\n")
+            with ExitStack() as stack:
+                streams = {}
+                for folder, suffix in _SAMPLE_FILES.items():
+                    path = output / "training" / folder / (stem + suffix)
+                    streams[folder] = stack.enter_context(path.open("xb"))
+                    created.append(path)
+                Image.frombytes("RGB", (camera.width, camera.height), camera.bgra, "raw", "BGRX").save(
+                    streams["image_2"], format="PNG",
+                )
+                np.asarray(points, dtype="<f4").tofile(streams["velodyne"])
+                streams["calib"].write(calibration(k, view, pose).encode("ascii"))
+                streams["label_2"].write("".join(rows).encode("ascii"))
+            with (output / _TRAIN_INDEX).open("ab+") as stream:
+                # Preserve an existing final ID even if the file has no trailing newline.
+                stream.seek(0, 2)
+                separator = b""
+                if stream.tell():
+                    stream.seek(-1, 2)
+                    if stream.read(1) != b"\n":
+                        separator = b"\n"
+                stream.write(separator + stem.encode("ascii") + b"\n")
         except Exception:
-            for path in temporary + files:
+            for path in created:
                 try:
                     path.unlink()
                 except OSError:
@@ -166,7 +186,7 @@ class KittiRecorder:
                         return
                 continue
             with self._lock:
-                index, failed = self._saved, self._error is not None
+                index, failed = self._next_index, self._error is not None
             saved, error = False, None
             if not failed:
                 try:
@@ -176,7 +196,9 @@ class KittiRecorder:
                     error = str(exc)
             with self._lock:
                 self._pending -= 1
-                self._saved += int(saved)
+                if saved:
+                    self._saved += 1
+                    self._next_index += 1
                 if error is not None:
                     self._error = error
                     self._state = "stopping" if self._pending else "error"
