@@ -79,6 +79,11 @@ def parse_arguments():
         help="attach RGB cameras from a single-camera or rig YAML (requires --web-preview)",
     )
     argparser.add_argument(
+        "--web-road-plane",
+        action="store_true",
+        help="offer the road-plane overlay in the Web RGB camera even without KITTI recording",
+    )
+    argparser.add_argument(
         "--lidar-config",
         metavar="YAML",
         help="attach a LiDAR with this YAML (no LiDAR if omitted)",
@@ -131,6 +136,8 @@ def parse_arguments():
         argparser.error("--web-preview-port must be between 0 and 65535")
     if args.camera_config and not args.web_preview:
         argparser.error("--camera-config requires --web-preview")
+    if args.web_road_plane and not (args.web_preview and args.camera_config):
+        argparser.error("--web-road-plane requires --web-preview and --camera-config")
     if args.kitti_capture_config and not (args.web_preview and args.camera_config):
         argparser.error("--kitti-capture-config requires --web-preview and --camera-config")
     if args.web_reconstruct and not args.web_preview:
@@ -319,7 +326,7 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                 model_cfg=cfg.MODEL, num_class=len(cfg.CLASS_NAMES), dataset=pcs_dataset
             )
             model.load_params_from_file(
-                filename="./model_zoo/pcdet/carla/pointpillar_7728.pth", logger=logger, to_cpu=True
+                filename="./model_zoo/pcdet/carla/pointpillar_fintune_30epoches.pth", logger=logger, to_cpu=True
             )
             model.cuda()
             model.eval()
@@ -333,6 +340,8 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
     web_preview = None
     cameras = []
     recorder = None
+    road_source = None
+    road_preview = None
     gt_frames = {}
     reconstruct = None
     ego_box = None
@@ -390,15 +399,37 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                     )
                     cameras.append(camera)
                     try:
-                        preview = CameraPreview(camera)
+                        show_road = (
+                            capture_camera and (capture_config.road_plane or args.web_road_plane)
+                        ) or (capture_config is None and args.web_road_plane and road_preview is None)
+                        tolerance = ((capture_config.road_plane_fit_tolerance_m if capture_camera else 0.12)
+                                     if show_road else None)
+                        preview = CameraPreview(camera, road_plane_tolerance=tolerance)
                         camera.init_camera()
                         camera_previews.append(preview)
+                        if show_road:
+                            road_preview = preview
                     except (RuntimeError, ValueError, ImportError) as exc:
                         if capture_camera:
                             raise SystemExit(f"KITTI capture camera {config.name!r} unavailable: {exc}") from exc
                         logger.warning("RGB camera %s unavailable: %s", config.name, exc)
+                    if capture_camera and capture_config.occlusion_from_depth:
+                        depth = camera_carla(client.carla_world, client.vehicle, config,
+                                             on_frame=recorder.add_depth, blueprint_id="sensor.camera.depth")
+                        cameras.append(depth)
+                        try:
+                            depth.init_camera()
+                        except (RuntimeError, ValueError, ImportError) as exc:
+                            raise SystemExit(f"KITTI depth camera for {config.name!r} unavailable: {exc}") from exc
             if recorder is not None:
                 lidar.on_scan = recorder.add_lidar
+            if road_preview is not None:
+                from kitti_capture.road_plane import RoadPlaneSource
+
+                try:
+                    road_source = RoadPlaneSource(client.carla_world, client.vehicle.id)
+                except (RuntimeError, ValueError) as exc:
+                    raise SystemExit(f"Road plane unavailable: {exc}") from exc
             initial_threshold = (
                 float(model.model_cfg.POST_PROCESSING.SCORE_THRESH) if model is not None else None
             )
@@ -432,13 +463,30 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                     raise replay_finished()
 
                 ticking_time, capture_frame = carla_ticking(client, idx, None)
+                road_points = None
+                wants_road_recording = False
+                if road_source is not None:
+                    wants_road_preview = road_preview.wants_road_points()
+                    if wants_road_preview or (recorder is not None and capture_config.road_plane):
+                        snapshot = client.carla_world.get_snapshot()
+                        if snapshot.frame == capture_frame:
+                            wants_road_recording = recorder is not None and recorder.wants_road_points(
+                                capture_frame, snapshot.timestamp.elapsed_seconds,
+                            )
+                            if wants_road_preview or wants_road_recording:
+                                road_points = road_source.collect(snapshot)
+                                if wants_road_preview:
+                                    road_preview.add_road_points(capture_frame, road_points)
                 live_boxes, live_labels = None, None
                 if want_gt:
                     boxes = gt_source.collect(capture_frame)
                     if boxes is not None:
                         gt_frames[capture_frame] = boxes
                         if recorder is not None:
-                            recorder.add_ground_truth(capture_frame, boxes)
+                            if not capture_config.road_plane:
+                                recorder.add_ground_truth(capture_frame, boxes)
+                            elif wants_road_recording:
+                                recorder.add_ground_truth(capture_frame, boxes, road_points)
                     for old_frame in tuple(gt_frames):
                         if old_frame < capture_frame - 31:
                             del gt_frames[old_frame]
@@ -611,7 +659,7 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
             try:
                 camera.close()
             except RuntimeError as exc:
-                logger.warning("Could not close RGB camera %s: %s", camera.config.name, exc)
+                logger.warning("Could not close camera %s (%s): %s", camera.config.name, camera.blueprint_id, exc)
         if visualizers:
             for vis in visualizers.values():
                 vis.destroy_window()

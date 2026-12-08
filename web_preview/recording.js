@@ -32,7 +32,8 @@
 
     let state = labels.get(current.state);
     if (pending) state = pending === "start" ? "Starting…" : "Stopping…";
-    const message = `${state} · ${current.saved.toLocaleString()} saved`;
+    const skipped = current.skippedNoPlane ? ` · ${current.skippedNoPlane.toLocaleString()} skipped (no road plane)` : "";
+    const message = `${state} · ${current.saved.toLocaleString()} saved${skipped}`;
     if (status.textContent !== message) status.textContent = message;
     output.hidden = !current.output;
     if (output.title !== (current.output || "")) {
@@ -55,6 +56,8 @@
     return {
       state: body.state,
       saved: body.saved,
+      skippedNoPlane: Number.isSafeInteger(body.skipped_no_plane) && body.skipped_no_plane > 0
+        ? body.skipped_no_plane : 0,
       output: typeof body.output === "string" ? body.output : "",
       error: typeof body.error === "string" ? body.error : "",
     };

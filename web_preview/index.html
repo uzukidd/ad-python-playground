@@ -38,7 +38,7 @@
     #camera-panel img { display: block; width: 100%; max-height: 45vh; object-fit: contain; background: #080d15; }
     #camera-panel img[hidden] { display: none; }
     #camera-panel figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 6px 9px; }
-    #camera-status { color: #a9bfd3; }
+    #camera-status { flex: 0 0 100%; min-width: 0; color: #a9bfd3; }
     @media (max-width: 650px) { #camera-panel { width: min(60vw, 340px); } }
     .camera-only #viewer, .camera-only .hint,
     .camera-only #confidence-control, .camera-only #confidence-value,
@@ -86,7 +86,7 @@
     <div id="box-labels"><div id="gt-labels"></div><div id="pred-labels"></div></div>
     <p class="hint">Drag to rotate · Right-drag or Shift-drag to pan · Scroll to zoom</p>
     <figure id="camera-panel" hidden>
-      <figcaption><strong id="camera-name"></strong><select id="camera-select" aria-label="Camera view" hidden></select><span id="camera-status"></span></figcaption>
+      <figcaption><strong id="camera-name"></strong><select id="camera-select" aria-label="Camera view" hidden></select><label id="road-plane-control" hidden><input id="show-road-plane" type="checkbox"> Road plane</label><span id="camera-status"></span></figcaption>
       <img id="camera-image" alt="Live RGB camera feed" hidden>
     </figure>
   </main>

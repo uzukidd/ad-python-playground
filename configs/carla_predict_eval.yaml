@@ -13,9 +13,9 @@ DATA_CONFIG:
           - NAME: mask_points_by_range
             POINT_CLOUD_RANGE: [0, -39.68, -3, 69.12, 39.68, 1]
           
-          - NAME: reflective_mapping
-            ALPHA: 0.0
-            BIAS: 0.0
+          # - NAME: reflective_mapping
+          #   ALPHA: 0.0
+          #   BIAS: 0.0
           
           - NAME: transform_points_to_voxels
             VOXEL_SIZE: [0.16, 0.16, 4]

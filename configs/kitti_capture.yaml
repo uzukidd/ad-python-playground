@@ -3,5 +3,14 @@ output_dir: ./data/kitti_carla_dataset
 camera: CAM_FRONT         # Full camera name from --camera-config
 sample_interval_seconds: 0.5  # Minimum simulation seconds between samples (KITTI raw: 10 Hz)
 max_frames: 200           # Maximum new samples per capture run
-include_empty: true       # Keep frames without matching boxes
-occlusion: 3              # Unknown; visibility is not estimated from depth
+include_empty: false       # Keep frames without matching boxes
+occlusion: 3                      # Fixed label when depth estimation is disabled.
+occlusion_from_depth: true        # Spawn one depth camera matching the capture RGB camera.
+occlusion_depth_tolerance_m: 0.15 # Ignore small depth differences at box corners.
+occlusion_max_depth_m: 50.0
+occlusion_filter: true            # Remove failing objects from label_2 only.
+occlusion_min_visible_vertices: 3
+occlusion_max_outside_vertices: 4  # Corners outside the image or the depth range.
+# Use a new output_dir for road-plane training if earlier samples have no plane files.
+road_plane: true                  # Write planes/; skip frames when no reliable plane can be fitted.
+road_plane_fit_tolerance_m: 0.12

@@ -8,6 +8,9 @@
   const status = document.querySelector("#camera-status");
   const cameraName = document.querySelector("#camera-name");
   const select = document.querySelector("#camera-select");
+  const roadControl = document.querySelector("#road-plane-control");
+  const roadToggle = document.querySelector("#show-road-plane");
+  let roadCameraIndex = -1;
   let etag = null, imageUrl = null, timer, request;
 
   async function poll() {
@@ -15,6 +18,8 @@
     request = controller;
     try {
       const query = new URLSearchParams({name: select.value});
+      const showRoad = !roadControl.hidden && roadToggle.checked;
+      if (showRoad) query.set("road_plane", "1");
       const response = await fetch(`/api/camera/frame?${query}`, {
         cache: "no-store", headers: etag ? {"If-None-Match": etag} : {},
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
@@ -33,7 +38,8 @@
         image.hidden = false;
         if (oldUrl) URL.revokeObjectURL(oldUrl);
         etag = response.headers.get("ETag");
-        status.textContent = `Frame ${response.headers.get("X-Frame-Id")}`;
+        const roadState = showRoad && response.headers.get("X-Road-Plane") !== "1" ? " · No road plane" : "";
+        status.textContent = `Frame ${response.headers.get("X-Frame-Id")}${roadState}`;
       } else {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -49,6 +55,7 @@
 
   function updateVisibility() {
     panel.hidden = !toggle.checked;
+    roadControl.hidden = select.selectedIndex !== roadCameraIndex || roadCameraIndex < 0;
     clearTimeout(timer);
     request?.abort();
     image.hidden = true;
@@ -68,6 +75,8 @@
       if (!response.ok) return;
       const names = await response.json();
       if (!Array.isArray(names) || !names.length) return;
+      roadCameraIndex = Number.parseInt(response.headers.get("X-Road-Plane-Camera"), 10);
+      if (!Number.isInteger(roadCameraIndex)) roadCameraIndex = -1;
       for (const name of names) select.add(new Option(name, name));
       cameraName.textContent = names[0];
       cameraName.hidden = names.length > 1;
@@ -75,6 +84,7 @@
       control.hidden = false;
       toggle.addEventListener("change", updateVisibility);
       select.addEventListener("change", updateVisibility);
+      roadToggle.addEventListener("change", updateVisibility);
       updateVisibility();
     } catch (error) {
       setTimeout(connect, 1000);

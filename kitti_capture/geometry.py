@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .occlusion import corner_visibility
+
 
 _CAM_AXES = np.array([[0, 1, 0, 0], [0, 0, -1, 0], [1, 0, 0, 0], [0, 0, 0, 1]])
 _LIDAR_AXES = np.diag([1, -1, 1, 1])
@@ -33,7 +35,7 @@ def _wrap(angle):
     return (angle + np.pi) % (2 * np.pi) - np.pi
 
 
-def labels(boxes, k, world_to_camera, width, height, occlusion):
+def labels(boxes, k, world_to_camera, width, height, occlusion, *, depth=None, config=None):
     result = []
     for label, box_pose, half in boxes:
         transform = world_to_camera @ box_pose
@@ -41,6 +43,16 @@ def labels(boxes, k, world_to_camera, width, height, occlusion):
         if not np.isfinite(transform).all() or center[2] <= _NEAR:
             continue
         corners = (_SIGNS * half) @ axes.T + center
+        occluded = occlusion
+        if depth is not None:
+            count, outside, tested = corner_visibility(
+                corners, k, depth, config.occlusion_max_depth_m, config.occlusion_depth_tolerance_m, _NEAR,
+            )
+            if config.occlusion_filter and (
+                count < config.occlusion_min_visible_vertices or outside > config.occlusion_max_outside_vertices
+            ):
+                continue
+            occluded = (0 if count >= 6 else 1 if count >= 4 else 2) if tested else 3
         front = corners[:, 2] >= _NEAR
         visible = list(corners[front])
         for i, j in _EDGES:
@@ -62,5 +74,5 @@ def labels(boxes, k, world_to_camera, width, height, occlusion):
         alpha = _wrap(ry - np.arctan2(bottom[0], bottom[2]))
         l, w, h = 2 * half
         coords = [alpha, *clipped_lo, *clipped_hi, h, w, l, *bottom, ry]
-        result.append(f"{label} {truncation:.6f} {occlusion} " + " ".join(f"{v:.6f}" for v in coords) + "\n")
+        result.append(f"{label} {truncation:.6f} {occluded} " + " ".join(f"{v:.6f}" for v in coords) + "\n")
     return result

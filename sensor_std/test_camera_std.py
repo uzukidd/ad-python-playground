@@ -44,6 +44,25 @@ class CarlaCameraTests(unittest.TestCase):
         actor.destroy.assert_called_once()
         self.assertIsNone(camera.get_single_frame())
 
+    @unittest.skipUnless(hasattr(lidar_std, "carla"), "CARLA Python package is required")
+    def test_depth_camera_reuses_rgb_mount_and_preserves_raw_frame(self):
+        config = CameraConfig(width=100, height=60, fov=70, sensor_tick=.15, location={"x": 2, "z": 1.5})
+        world, vehicle, listener = Mock(), Mock(), Mock()
+        camera = camera_carla(world, vehicle, config, on_frame=listener, blueprint_id="sensor.camera.depth")
+        self.addCleanup(camera.close)
+        camera.init_camera()
+        world.get_blueprint_library.return_value.find.assert_called_once_with("sensor.camera.depth")
+        blueprint, mount = world.spawn_actor.call_args.args
+        self.assertEqual(dict(call.args for call in blueprint.set_attribute.call_args_list), {
+            "image_size_x": "100", "image_size_y": "60", "fov": "70", "sensor_tick": "0.15",
+        })
+        self.assertEqual((mount.location.x, mount.location.z), (2, 1.5))
+        callback = world.spawn_actor.return_value.listen.call_args.args[0]
+        callback(SimpleNamespace(frame=23, timestamp=1.0, width=1, height=1,
+                                 raw_data=b"\x12\x34\x56\xff", transform=mount))
+        frame = listener.call_args.args[0]
+        self.assertEqual((frame.frame_id, frame.bgra, frame.pose), (23, b"\x12\x34\x56\xff", mount.get_matrix()))
+
     def test_nuscenes_rig_channel_order_and_mounts(self):
         path = Path(__file__).resolve().parents[1] / "configs" / "camera_nuscenes.yaml"
         configs = load_camera_configs(path)

@@ -169,28 +169,32 @@ class _Handler(BaseHTTPRequestHandler):
         elif target.path in ("/api/camera", "/api/cameras"):
             names = tuple(self.preview._cameras)
             payload = names if target.path == "/api/cameras" else next(iter(names), None)
-            self._reply(200, json.dumps(payload).encode("utf-8"),
+            road_camera = next((i for i, camera in enumerate(self.preview._cameras.values())
+                                if camera.road_plane_enabled), -1)
+            self._reply(200, json.dumps(payload).encode("utf-8"), X_Road_Plane_Camera=road_camera,
                         Content_Type="application/json; charset=utf-8")
         elif target.path == "/api/camera/frame":
-            names = parse_qs(target.query, keep_blank_values=True).get("name")
+            query = parse_qs(target.query, keep_blank_values=True)
+            names = query.get("name")
             camera = (next(iter(self.preview._cameras.values()), None) if names is None
                       else self.preview._cameras.get(names[0]))
             if camera is None:
                 self._reply(404)
                 return
             try:
-                frame = camera.latest(self.headers.get("If-None-Match"))
+                frame = camera.latest(self.headers.get("If-None-Match"), road_plane=query.get("road_plane") == ["1"])
             except (ImportError, OSError, ValueError):
                 self._reply(503)
                 return
             if frame is None:
                 self._reply(204)
             else:
-                frame_id, etag, jpeg = frame
+                frame_id, etag, jpeg, road_drawn = frame
                 if jpeg is None:
                     self._reply(304, ETag=etag)
                 else:
-                    self._reply(200, jpeg, Content_Type="image/jpeg", ETag=etag, X_Frame_Id=frame_id)
+                    self._reply(200, jpeg, Content_Type="image/jpeg", ETag=etag, X_Frame_Id=frame_id,
+                                X_Road_Plane=int(road_drawn))
         elif target.path == "/api/channels":
             body = json.dumps(self.preview.channels).encode("utf-8")
             self._reply(

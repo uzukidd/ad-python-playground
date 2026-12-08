@@ -104,6 +104,46 @@ class WebPointCloudPreviewTests(unittest.TestCase):
         self.assertNotEqual(front_jpeg, back_jpeg)
         self.assertEqual(self.get("/api/camera/frame?name=CAM_UNKNOWN")[0], 404)
 
+    def test_road_plane_overlay_requires_opt_in_and_matching_camera_frame(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        from PIL import Image
+        from sensor_std.camera_std import CameraFrame
+        from web_preview.camera import CameraPreview
+
+        sensor = Mock(config=SimpleNamespace(name="Front RGB", fov=90))
+        pose = np.eye(4)
+        pose[2, 3] = 1.5
+        sensor.get_single_frame.return_value = CameraFrame(41, 2.0, 160, 90, b"\x20\x20\x20\xff" * 14400, pose)
+        camera = CameraPreview(sensor, road_plane_tolerance=.12)
+        preview = WebPointCloudPreview([], port=0, camera=camera)
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        _, headers, cameras = self.get("/api/cameras")
+        self.assertEqual((headers["X-Road-Plane-Camera"], json.loads(cameras)), ("0", ["Front RGB"]))
+        plain_path = "/api/camera/frame"
+        road_path = plain_path + "?road_plane=1"
+        _, plain_headers, plain = self.get(plain_path)
+        self.assertFalse(camera.wants_road_points())
+        points = [(x, y, 0) for x in (4, 6, 9) for y in (-1.7, 0, 1.7)]
+        camera.add_road_points(40, points)
+        code, missing_headers, missing = self.get(road_path)
+        self.assertEqual((code, missing_headers["X-Road-Plane"], missing), (200, "0", plain))
+        self.assertTrue(camera.wants_road_points())
+        camera.add_road_points(41, points)
+        code, drawn_headers, drawn = self.get(road_path, {"If-None-Match": missing_headers["ETag"]})
+        self.assertEqual((code, drawn_headers["X-Frame-Id"], drawn_headers["X-Road-Plane"]), (200, "41", "1"))
+        with Image.open(BytesIO(drawn)) as image:
+            red, green, blue = image.getpixel((80, 65))
+            self.assertGreater(green, red + 30)
+            self.assertGreater(blue, red + 15)
+            self.assertEqual(image.getpixel((80, 25)), (32, 32, 32))
+        self.assertEqual(self.get(road_path, {"If-None-Match": drawn_headers["ETag"]})[0], 304)
+        self.assertEqual(self.get(plain_path, {"If-None-Match": plain_headers["ETag"]})[0], 304)
+        sensor.get_single_frame.return_value = sensor.get_single_frame.return_value._replace(frame_id=42)
+        self.assertEqual(self.get(road_path)[1]["X-Road-Plane"], "0")
+
     def test_default_port_falls_back_but_explicit_port_does_not(self):
         with socket.socket() as listener:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

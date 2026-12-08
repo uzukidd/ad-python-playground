@@ -1,4 +1,4 @@
-"""Latest-frame CARLA RGB camera sensor."""
+"""Latest-frame CARLA camera sensor for raw BGRA images."""
 
 from dataclasses import dataclass, field
 from math import isfinite
@@ -87,10 +87,11 @@ class CameraFrame(NamedTuple):
 
 
 class camera_carla:
-    """Attach a camera to a vehicle and keep only its latest BGRA frame."""
+    """Attach a rigid camera to a vehicle and keep only its latest raw BGRA frame."""
 
-    def __init__(self, carla_world, vehicle, config, *, on_frame=None):
+    def __init__(self, carla_world, vehicle, config, *, on_frame=None, blueprint_id="sensor.camera.rgb"):
         self._on_frame = on_frame
+        self.blueprint_id = blueprint_id
         self.carla_world = carla_world
         self.vehicle = vehicle
         self.config = config
@@ -103,7 +104,7 @@ class camera_carla:
         if self.camera is not None:
             return
         config = self.config
-        blueprint = self.carla_world.get_blueprint_library().find("sensor.camera.rgb")
+        blueprint = self.carla_world.get_blueprint_library().find(self.blueprint_id)
         for attribute, value in (("image_size_x", config.width), ("image_size_y", config.height),
                                  ("fov", config.fov), ("sensor_tick", config.sensor_tick)):
             blueprint.set_attribute(attribute, str(value))

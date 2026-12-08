@@ -12,6 +12,8 @@ from PIL import Image
 
 from kitti_capture import CaptureConfig, KittiRecorder
 from kitti_capture.geometry import camera_matrix, intrinsics, labels
+from kitti_capture.occlusion import decode_depth
+from kitti_capture.test_visibility import depth_frame, road_grid
 from sensor_std.camera_std import CameraFrame
 from sensor_std.ground_truth import GroundTruthBox, GroundTruthConfig, GroundTruthSource, actor_boxes, boxes_in_lidar
 
@@ -138,6 +140,57 @@ class KittiCaptureTests(unittest.TestCase):
         calib = dict(line.split(": ") for line in (training / "calib/000000.txt").read_text().splitlines())
         velo_to_cam = np.fromstring(calib["Tr_velo_to_cam"], sep=" ").reshape(3, 4)
         np.testing.assert_allclose(velo_to_cam @ [10, -1, 0, 1], [1, 0, 10])
+
+    def test_optional_depth_and_plane_keep_frame_alignment_and_filter_only_labels(self):
+        recorder = self.recorder(max_frames=1, occlusion_from_depth=True, occlusion_filter=True, road_plane=True)
+        self.assertFalse(recorder.wants_road_points(11, 1.0))
+        recorder.start()
+        self.assertTrue(recorder.wants_road_points(11, 1.0))
+        self.sample_camera(recorder, 11)
+        pose, hidden = np.eye(4), np.eye(4)
+        pose[:3, 3] = 10, -3, 0
+        hidden[:3, 3] = 10, 3, 0
+        boxes = [GroundTruthBox(name, box_pose, np.array([1, 1, 1]))
+                 for name, box_pose in (("Car", pose), ("Cyclist", hidden))]
+        recorder.add_ground_truth(11, boxes, road_grid())
+        recorder.add_lidar((np.array([[1, 2, 3, .5]]), 1.0, np.eye(4), 11))
+        recorder.add_depth(depth_frame(10, 5))
+        self.assertEqual(recorder.status()["saved"], 0)
+        bgra = bytearray(depth_frame(11, 25).bgra)
+        dark = depth_frame(11, 5).bgra[:4] * 50
+        for y in range(60):
+            bgra[(y * 100 + 50) * 4:(y + 1) * 400] = dark
+        with patch("kitti_capture.recorder.decode_depth", wraps=decode_depth) as decode:
+            recorder.add_depth(depth_frame(11, 25)._replace(bgra=bytes(bgra)))
+            self.assertEqual(self.wait_state(recorder, "completed")["saved"], 1)
+            decode.assert_called_once()
+        training = self.root / "training"
+        rows = (training / "label_2/000000.txt").read_text().splitlines()
+        self.assertEqual([row.split()[0:3] for row in rows], [["Car", "0.000000", "0"]])
+        plane = (training / "planes/000000.txt").read_text().splitlines()[3]
+        np.testing.assert_allclose(np.fromstring(plane, sep=" "), [0, -1, 0, 0], atol=1e-8)
+        np.testing.assert_equal(np.fromfile(training / "velodyne/000000.bin", dtype="<f4"), [1, 2, 3, .5])
+
+    def test_unreliable_road_plane_skips_entire_sample_and_leaves_no_index_gap(self):
+        recorder = self.recorder(max_frames=1, road_plane=True)
+        recorder.start()
+        self.sample_camera(recorder, 11, 1.0)
+        self.sample_world(recorder, 11)
+        recorder.add_lidar((np.zeros((1, 4)), 1.0, np.eye(4), 11))
+        with recorder._lock:
+            self.assertEqual(recorder._last, 11)
+        self.assertFalse(recorder.wants_road_points(12, 1.05))
+        recorder.stop()
+        self.assertEqual(self.wait_state(recorder, "stopped")["skipped_no_plane"], 1)
+        split = self.root / "ImageSets/train.txt"
+        self.assertEqual(split.read_bytes(), b"")
+        self.assertEqual(list((self.root / "training").glob("*/*")), [])
+        self.assertEqual(recorder.start()["skipped_no_plane"], 0)
+        recorder.add_ground_truth(12, (), road_grid())
+        self.sample_camera(recorder, 12, 1.25)
+        recorder.add_lidar((np.zeros((1, 4)), 1.25, np.eye(4), 12))
+        self.assertEqual(self.wait_state(recorder, "completed")["saved"], 1)
+        self.assertEqual(split.read_bytes(), b"000000\n")
 
     def test_sampling_uses_simulation_seconds_not_frame_id_gaps(self):
         recorder = self.recorder(sample_interval_seconds=0.2, max_frames=3)
