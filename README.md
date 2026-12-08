@@ -1,6 +1,6 @@
 # ad-python-experiment
 
-![image-20261202143237894](./README.assets/image-20261202143237894.png)
+![image-20261208105908703](./README.assets/image-20261208105908703.png)
 
 ## Dependencies
 
@@ -54,7 +54,3 @@ python carla_perception.py --web-preview --web-reconstruct --camera-config confi
   ```
 * BeamNG
   * see `main_playground.ipynb` for more details.
-
-## Change log
-
-[2025.4.23] Fixed open3d windows blank screen.
