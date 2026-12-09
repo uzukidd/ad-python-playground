@@ -1,6 +1,8 @@
 import json
 import socket
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
@@ -10,6 +12,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 import numpy as np
 
 from web_preview import WebPointCloudPreview
+from web_preview.reconstruction_config import ReconstructionConfig
 
 
 class WebPointCloudPreviewTests(unittest.TestCase):
@@ -27,6 +30,42 @@ class WebPointCloudPreviewTests(unittest.TestCase):
             response = error
         with response:
             return response.code, response.headers, response.read()
+
+    def test_speed_updates_without_a_sensor_channel(self):
+        preview = WebPointCloudPreview([], port=0)
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        self.assertEqual(self.get("/api/speed")[0], 204)
+        for speed in (0.0, 10.4):
+            preview.publish_speed(speed)
+            code, _, body = self.get("/api/speed")
+            self.assertEqual((code, json.loads(body)), (200, {"speed_kmh": speed}))
+        preview.publish_speed(None)
+        self.assertEqual(self.get("/api/speed")[0], 204)
+
+    def test_lane_map_matches_published_cloud_without_altering_its_body(self):
+        self.assertEqual(self.get("/api/map?channel=detector")[0], 404)
+        preview = WebPointCloudPreview(["detector", "other"], port=0, lane_gt=True)
+        self.addCleanup(preview.close)
+        self.url = preview.start().rstrip("/")
+        self.assertEqual(self.get("/api/channels")[1]["X-Lane-GT-Enabled"], "1")
+        map_url = "/api/map?channel=detector"
+        self.assertEqual(self.get(map_url)[0], 204)
+        self.assertEqual(self.get(map_url + "&frame_id=bad")[0], 400)
+        points = np.array([[7, 8, 9]], dtype="<f4")
+        lanes = {"ego_lane": [12, 1, -2], "ground_z": -1.8,
+                 "lanes": [{"key": [12, 1, -2], "vertices": [0, 1, 2] * 3}]}
+        with patch("web_preview.server.monotonic_ns", side_effect=[1, 2, 1_000_000_001]):
+            preview.publish("detector", 10, points, lane_map=lanes)
+            preview.publish("detector", 11, points, lane_map={"ego_lane": None, "lanes": []})
+            self.assertEqual(self.get(map_url + "&frame_id=11")[0], 204)
+            preview.publish("detector", 12, points, lane_map={"ego_lane": None, "lanes": []})
+        self.assertEqual(json.loads(self.get(map_url + "&frame_id=10")[2]), {**lanes, "frame_id": 10})
+        self.assertEqual(json.loads(self.get(map_url)[2]), {"frame_id": 12, "ego_lane": None, "lanes": []})
+        self.assertEqual(self.get("/api/map?channel=other&frame_id=10")[0], 204)
+        code, headers, body = self.get("/api/frame?channel=detector")
+        self.assertEqual((code, headers["X-Frame-Id"], body[:12]), (200, "12", points.tobytes()))
+        self.assertEqual(json.loads(body[12:]), {"gt": [], "pred": []})
 
     def test_recording_start_and_stop_require_local_json(self):
         self.assertEqual(self.get("/api/recording")[0], 404)
@@ -240,23 +279,35 @@ class WebPointCloudPreviewTests(unittest.TestCase):
             sleep(0.01)
         self.assertEqual(current["X-Recon-Snapshot"], "1")
 
-    def test_tracked_shape_is_fitted_once_and_follows_detection_pose(self):
+    def test_tracked_shape_refits_from_current_scan_and_keeps_last_success(self):
         mesh = np.array([[0., 0., 0.], [1., 0., 0.], [0., 2., 0.]])
         fitter = Mock()
-        fitter.fit_indexed.side_effect = lambda points, boxes, labels, scores: [(0, mesh + boxes[0, :3])]
-        preview = WebPointCloudPreview(["detector"], port=0, reconstruct=fitter, max_fps=1e9)
+
+        def fit(points, boxes, labels, scores):
+            scale = points[0, 0]
+            return [(0, mesh * scale + boxes[0, :3])] if scale > 0 else ()
+
+        fitter.fit_indexed.side_effect = fit
+        logger = Mock()
+        with TemporaryDirectory() as directory:
+            config_path = Path(directory) / "reconstruction.yaml"
+            config_path.write_text("refit_interval_frames: 6\n", encoding="utf-8")
+            config = ReconstructionConfig.load(config_path)
+        preview = WebPointCloudPreview(["detector"], port=0, reconstruct=fitter, max_fps=1e9, logger=logger,
+                                       reconstruction_config=config)
         self.addCleanup(preview.close)
         self.url = preview.start().rstrip("/")
         path = "/api/frame?channel=detector&reconstruction=1"
         self.assertEqual(self.get(path)[0], 204)
 
-        def publish_and_wait(frame_id, hits, x=10., yaw=0., visible=True, active=True):
+        def publish_and_wait(frame_id, hits, x=10., yaw=0., visible=True, active=True, scale=1., scan=None):
             boxes = [[x, 0., 0., 4., 2., 1., yaw]] if visible else None
             with patch("web_preview.server.monotonic_ns", return_value=frame_id):
                 preview.publish(
-                    "detector", frame_id, np.zeros((1, 3)), pred_boxes=boxes,
+                    "detector", frame_id, np.array([[scale, 0., 0.]]), pred_boxes=boxes,
                     pred_labels=["Car"], pred_scores=[.9],
-                    reconstruction_tracking=(((0, 1, hits),) if visible else (),
+                    reconstruction_tracking=(frame_id if scan is None else scan,
+                                             ((0, 1, hits),) if visible else (),
                                              frozenset({1} if active else ())),
                 )
             deadline = monotonic() + 2
@@ -278,8 +329,23 @@ class WebPointCloudPreviewTests(unittest.TestCase):
                                    [[12., 0., 0.], [12., 1., 0.], [10., 0., 0.]], atol=1e-6)
         self.assertEqual(preview.latest_reconstruction_timing("detector")[2], 0.)
         fitter.fit_indexed.assert_called_once()
-        self.assertEqual(publish_and_wait(6, 0, visible=False, active=False)[0], 0)
-        self.assertEqual(publish_and_wait(7, 1)[0], 0)
+        self.assertEqual(publish_and_wait(8, 8, scale=2)[0], 1)
+        fitter.fit_indexed.assert_called_once()
+        count, body = publish_and_wait(9, 9, scale=2)
+        self.assertEqual(count, 1)
+        expected = [[10., 0., 0.], [12., 0., 0.], [10., 4., 0.]]
+        np.testing.assert_allclose(np.frombuffer(body[40:76], dtype="<f4").reshape(3, 3), expected)
+        self.assertEqual(publish_and_wait(23, 9, scale=3, scan=9)[0], 1)
+        self.assertEqual(fitter.fit_indexed.call_count, 2)
+        count, body = publish_and_wait(24, 19, scale=0, scan=15)
+        self.assertEqual(count, 1)
+        np.testing.assert_allclose(np.frombuffer(body[40:76], dtype="<f4").reshape(3, 3), expected)
+        fitter.fit_indexed.side_effect = RuntimeError("solver failed")
+        self.assertEqual(publish_and_wait(33, 29)[0], 1)
+        logger.exception.assert_called_once()
+        self.assertEqual(fitter.fit_indexed.call_count, 4)
+        self.assertEqual(publish_and_wait(34, 0, visible=False, active=False)[0], 0)
+        self.assertEqual(publish_and_wait(35, 1)[0], 0)
         fitter.assert_not_called()
 
     def test_reconstruction_snapshot_stays_aligned_and_live_view_continues(self):

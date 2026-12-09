@@ -20,7 +20,7 @@
     #confidence-control { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
     #min-confidence { width: 100px; accent-color: #ffac56; }
     #confidence-value { min-width: 4ch; color: #ffac56; font-variant-numeric: tabular-nums; }
-    #status { color: #a9bfd3; }
+    #status, #lane-status { color: #a9bfd3; }
     #recording-control:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; flex: 0 0 100%; min-width: 0; }
     #recording-control button:disabled { opacity: .55; cursor: default; }
     #recording-status, #recording-output { color: #a9bfd3; }
@@ -34,6 +34,9 @@
     #gt-labels .box-label { color: #71e999; transform: translate(-50%, 3px); }
     #pred-labels .box-label { color: #ffac56; transform: translate(-50%, calc(-100% - 3px)); }
     .hint { position: absolute; bottom: 12px; left: 14px; margin: 0; color: #829db3; pointer-events: none; }
+    #speed-panel { position: absolute; top: 12px; left: 14px; z-index: 1; padding: 7px 12px 10px; color: white; font-family: "Segoe UI", system-ui, sans-serif; font-weight: 300; pointer-events: none; }
+    #speed-value { display: block; font-size: clamp(46px, 9vw, 76px); line-height: 1; font-variant-numeric: tabular-nums; transform: scaleX(.84); transform-origin: left center; }
+    #speed-unit { display: block; margin-top: 3px; font-size: 18px; }
     #camera-panel { position: absolute; top: 12px; right: 14px; width: min(38vw, 520px); margin: 0; border: 1px solid #3b5066; border-radius: 6px; overflow: hidden; background: #111924; box-shadow: 0 3px 16px #06101a8c; }
     #camera-panel img { display: block; width: 100%; max-height: 45vh; object-fit: contain; background: #080d15; }
     #camera-panel img[hidden] { display: none; }
@@ -44,12 +47,15 @@
     .camera-only #confidence-control, .camera-only #confidence-value,
     .camera-only #top, .camera-only #reset, .camera-only label:has(#orthographic),
     .camera-only .layers label:not(#camera-control) { display: none; }
-    .camera-only #camera-panel { position: relative; top: auto; right: auto; width: min(96%, 1100px); margin: 12px auto; }
+    .camera-only main { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 12px; padding: 12px 14px; }
+    .camera-only #speed-panel { position: static; grid-area: 1 / 1; justify-self: start; }
+    .camera-only #camera-panel { position: relative; top: auto; right: auto; grid-area: 1 / 2; justify-self: end; width: min(100%, 1100px); box-sizing: border-box; }
     .camera-only #camera-panel img { max-height: 78vh; }
   </style>
   <script src="/viewer.js" defer></script>
   <script src="/camera.js" defer></script>
   <script src="/recording.js" defer></script>
+  <script src="/speed.js" defer></script>
 </head>
 <body>
   <header>
@@ -63,6 +69,9 @@
       <label id="camera-control" hidden><input id="show-camera" type="checkbox" checked>Camera</label>
       <label id="tracking-control" style="--layer-color: #29e2d1" hidden><input id="show-tracks" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>EKF trajectories</label>
       <label id="reconstruction-control" style="--layer-color: #aa90dc" hidden><input id="show-reconstruction" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Vehicle meshes</label>
+      <label id="lane-nearby-control" style="--layer-color: #6985a8" hidden><input id="show-lanes" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Nearby lanes</label>
+      <label id="lane-road-control" style="--layer-color: #5b9eff" hidden><input id="show-current-road" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Current road</label>
+      <label id="lane-current-control" style="--layer-color: #51f0a5" hidden><input id="show-current-lane" type="checkbox" checked><span class="swatch" aria-hidden="true"></span>Current lane</label>
     </div>
     <label id="confidence-control" title="Sets the detector post-processing threshold for predictions and reconstruction">
       Min confidence <input id="min-confidence" type="range" min="0" max="100" step="any" disabled>
@@ -72,6 +81,7 @@
     <button id="top" type="button" title="Switch to orthographic bird’s-eye view">Top view</button>
     <button id="reset" type="button">Reset view</button>
     <span id="status" role="status">Connecting…</span>
+    <span id="lane-status" hidden></span>
     <section id="recording-control" aria-label="KITTI capture" hidden>
       <strong>KITTI capture</strong>
       <button id="recording-start" type="button" disabled>Start capture</button>
@@ -85,6 +95,10 @@
     <canvas id="viewer" aria-label="Interactive 3D point cloud"></canvas>
     <div id="box-labels"><div id="gt-labels"></div><div id="pred-labels"></div></div>
     <p class="hint">Drag to rotate · Right-drag or Shift-drag to pan · Scroll to zoom</p>
+    <div id="speed-panel" role="group" aria-label="Ego vehicle speed">
+      <span id="speed-value">—</span>
+      <span id="speed-unit">km/h</span>
+    </div>
     <figure id="camera-panel" hidden>
       <figcaption><strong id="camera-name"></strong><select id="camera-select" aria-label="Camera view" hidden></select><label id="road-plane-control" hidden><input id="show-road-plane" type="checkbox"> Road plane</label><span id="camera-status"></span></figcaption>
       <img id="camera-image" alt="Live RGB camera feed" hidden>

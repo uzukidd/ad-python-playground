@@ -1,0 +1,12 @@
+# Pass --reconstruction-config with this file to enable GCPR16 in the Web preview.
+matrices_dir: null          # null uses the packaged prior. Relative paths start beside this YAML.
+refit_interval_frames: 10   # Minimum CARLA frame gap between fit attempts per track.
+min_consecutive_hits: 3
+max_candidate_boxes: 8
+max_fitted_vehicles: 5
+max_distance_m: 45.0        # Horizontal distance from the LiDAR.
+min_points: 20              # Minimum number of LiDAR returns inside the detection box.
+fit_iterations: 3
+max_solver_iterations: 16
+cost_tolerance: 0.1
+untracked_fit_interval_seconds: 0.5

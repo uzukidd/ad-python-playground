@@ -5,6 +5,7 @@ import json
 import logging
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from math import isfinite
 from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter
@@ -20,6 +21,7 @@ _ASSETS = {
     "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
     "/camera.js": ("camera.js", "text/javascript; charset=utf-8"),
     "/recording.js": ("recording.js", "text/javascript; charset=utf-8"),
+    "/speed.js": ("speed.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -37,6 +39,7 @@ class _Frame(NamedTuple):
     compute_seconds: float = 0.0
     reconstruction_seconds: float = 0.0
     confidence_revision: int = 0
+    map_payload: dict | None = None
 
     @property
     def etag(self):
@@ -161,6 +164,13 @@ class _Handler(BaseHTTPRequestHandler):
         if target.path in _ASSETS:
             name, content_type = _ASSETS[target.path]
             self._reply(200, Path(__file__).with_name(name).read_bytes(), Content_Type=content_type)
+        elif target.path == "/api/speed":
+            with self.preview._lock:
+                speed_kmh = self.preview._speed_kmh
+            if speed_kmh is None:
+                self._reply(204)
+            else:
+                self._json(200, {"speed_kmh": speed_kmh})
         elif target.path == "/api/recording":
             if self.preview._recorder is None:
                 self._reply(404)
@@ -201,8 +211,31 @@ class _Handler(BaseHTTPRequestHandler):
                 200, body, Content_Type="application/json; charset=utf-8",
                 X_Recon_Enabled=int(self.preview._reconstruct is not None),
                 X_Tracking_Enabled=int(self.preview._tracking),
+                X_Lane_GT_Enabled=int(self.preview._lane_gt),
                 **self._confidence_headers(self.preview.confidence_settings()[0]),
             )
+        elif target.path == "/api/map":
+            query = parse_qs(target.query)
+            channel = query.get("channel", [""])[0]
+            if channel not in self.preview._maps:
+                self._reply(404)
+                return
+            try:
+                requested = query.get("frame_id", [None])[0]
+                frame_id = None if requested is None else int(requested)
+            except ValueError:
+                self._reply(400)
+                return
+            with self.preview._lock:
+                maps = self.preview._maps[channel]
+                payload = maps.get(frame_id if frame_id is not None else next(reversed(maps), None))
+                recon = self.preview._recon_frames.get(channel)
+                if payload is None and recon is not None and recon.frame_id == frame_id:
+                    payload = recon.map_payload
+            if payload is None:
+                self._reply(204)
+            else:
+                self._json(200, payload)
         elif target.path in ("/api/frame", "/api/points"):
             query = parse_qs(target.query)
             channel = query.get("channel", [""])[0]
@@ -251,12 +284,15 @@ class WebPointCloudPreview:
 
     def __init__(self, channels, port=None, *, max_points=60_000, max_fps=10,
                  reconstruct=None, ego_mesh=None, logger=None, confidence=None, tracking=False,
-                 camera=None, cameras=(), recorder=None):
+                 camera=None, cameras=(), recorder=None, lane_gt=False, reconstruction_config=None):
         if max_points < 1 or max_fps <= 0:
             raise ValueError("max_points and max_fps must be positive")
         self.channels = tuple(dict.fromkeys(channels))
         self._frames = dict.fromkeys(self.channels)
+        self._lane_gt = lane_gt
+        self._maps = {channel: {} for channel in self.channels} if lane_gt else {}
         self._lock = Lock()
+        self._speed_kmh = None
         self._confidence = None if confidence is None else self._validate_confidence(confidence)
         self._confidence_revision = 0
         self._port = port
@@ -264,6 +300,7 @@ class WebPointCloudPreview:
         self._interval_ns = max(1, int(1e9 / max_fps))
         self._server = self._thread = None
         self._reconstruct = reconstruct
+        self._reconstruction_config = reconstruction_config
         self._tracking = tracking
         self._recorder = recorder
         camera_previews = ((camera,) if camera is not None else ()) + tuple(cameras)
@@ -284,6 +321,11 @@ class WebPointCloudPreview:
         if type(value) not in (int, float) or not 0 <= value <= 1:
             raise ValueError("confidence must be a number from 0 to 1")
         return float(value)
+
+    def publish_speed(self, speed_kmh):
+        """Publish the latest ego speed independently of sensor frames."""
+        with self._lock:
+            self._speed_kmh = speed_kmh if speed_kmh is not None and isfinite(speed_kmh) else None
 
     def confidence_settings(self):
         with self._lock:
@@ -322,7 +364,7 @@ class WebPointCloudPreview:
                     from .reconstruction import ReconstructionWorker
 
                     self._recon_worker = ReconstructionWorker(
-                        self._reconstruct, self._complete_reconstruction, self._logger,
+                        self._reconstruct, self._complete_reconstruction, self._logger, self._reconstruction_config,
                     )
                 thread.start()
             except BaseException:
@@ -337,7 +379,7 @@ class WebPointCloudPreview:
     def publish(
         self, channel, frame_id, points, *, gt_boxes=None, pred_boxes=None,
         gt_labels=None, pred_labels=None, pred_scores=None, compute_seconds=0.0,
-        confidence_revision=None, tracks=None, reconstruction_tracking=None,
+        confidence_revision=None, tracks=None, reconstruction_tracking=None, lane_map=None,
     ):
         """Publish points (N, >=3) and optional boxes (M, >=7) from CPU arrays.
 
@@ -346,6 +388,8 @@ class WebPointCloudPreview:
         pair per box). Geometry is [x, y, z, dx, dy, dz, yaw] with center
         coordinates and yaw around +Z in radians. Labels and scores are
         aligned with the corresponding input box rows; GT has no score.
+        ``reconstruction_tracking`` carries the CARLA scan frame, detection-to-track
+        assignments and active track IDs for tracked mesh fitting.
         ``compute_seconds`` is the producer-side time before publishing, for
         same-frame timing logs only. Publication never waits on browser I/O.
         """
@@ -391,11 +435,17 @@ class WebPointCloudPreview:
             source_points, len(xyz), len(gt_annotations), len(pred_annotations), now,
             compute_seconds=compute_seconds + (perf_counter() - started),
             confidence_revision=confidence_revision,
+            map_payload={**lane_map, "frame_id": int(frame_id)} if self._lane_gt and lane_map is not None else None,
         )
         with self._lock:
             if confidence_revision != self._confidence_revision:
                 return
             self._frames[channel] = frame
+            if frame.map_payload is not None:
+                maps = self._maps[channel]
+                maps[frame.frame_id] = frame.map_payload
+                if len(maps) > 16:
+                    del maps[next(iter(maps))]
             last_request = self._recon_requested.get(channel)
         worker = self._recon_worker
         if worker is not None and last_request is not None and monotonic() - last_request < 2:

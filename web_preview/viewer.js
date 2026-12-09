@@ -8,6 +8,10 @@ const reconstructionControl = document.querySelector("#reconstruction-control");
 const showReconstruction = document.querySelector("#show-reconstruction");
 const trackingControl = document.querySelector("#tracking-control");
 const orthographic = document.querySelector("#orthographic");
+const laneNearbyControl = document.querySelector("#lane-nearby-control");
+const laneRoadControl = document.querySelector("#lane-road-control");
+const laneCurrentControl = document.querySelector("#lane-current-control");
+const laneStatus = document.querySelector("#lane-status");
 const labelOverlay = document.querySelector("#box-labels");
 const annotationDecoder = new TextDecoder("utf-8", {fatal: true});
 const perspectiveSlope = Math.tan(Math.PI / 8);
@@ -124,8 +128,9 @@ function run(channels, response) {
     precision mediump float;
     varying mediump float surfaceShade;
     uniform vec3 layerColor;
+    uniform float layerOpacity;
     void main() {
-      gl_FragColor = vec4(layerColor * surfaceShade, 1.0);
+      gl_FragColor = vec4(layerColor * surfaceShade, layerOpacity);
     }
   `));
   gl.linkProgram(program);
@@ -135,7 +140,7 @@ function run(channels, response) {
   gl.useProgram(program);
 
   const uniforms = {};
-  for (const name of ["target", "right", "up", "back", "scale", "pointSize", "layerColor", "inverseDistance", "nearClipW"]) {
+  for (const name of ["target", "right", "up", "back", "scale", "pointSize", "layerColor", "layerOpacity", "inverseDistance", "nearClipW"]) {
     uniforms[name] = gl.getUniformLocation(program, name);
   }
   const point = gl.getAttribLocation(program, "point");
@@ -153,10 +158,51 @@ function run(channels, response) {
   const tracksLayer = layer("show-tracks", gl.LINES, [41, 226, 209]);
   const meshLayer = layer("show-reconstruction", gl.TRIANGLES, [170, 144, 220]);
   const meshShadeBuffer = gl.createBuffer();
+  const laneLayer = layer("show-lanes", gl.TRIANGLES, [105, 133, 168]);
+  const roadLayer = layer("show-current-road", gl.TRIANGLES, [91, 158, 255]);
+  const currentLaneLayer = layer("show-current-lane", gl.TRIANGLES, [81, 240, 165]);
   const layers = [pointsLayer, gtLayer, predLayer, tracksLayer];
+  const laneLayers = [laneLayer, roadLayer, currentLaneLayer];
+  const laneEnabled = response.headers.get("X-Lane-GT-Enabled") === "1";
+  const showMap = () => laneEnabled && laneLayers.some(({toggle}) => toggle.checked);
+  for (const {toggle} of laneLayers) toggle.addEventListener("change", () => {
+    updateLaneStatus();
+    draw();
+  });
   for (const {toggle} of layers) toggle.addEventListener("change", draw);
   showLabels.addEventListener("change", draw);
   orthographic.addEventListener("change", draw);
+
+  let egoLane = null;
+
+  function updateLaneStatus() {
+    laneStatus.hidden = !showMap();
+    laneStatus.textContent = egoLane
+      ? `Ego · Road ${egoLane[0]} · Section ${egoLane[1]} · Lane ${egoLane[2]}`
+      : "Ego · No driving lane";
+  }
+
+  function uploadLaneLayers(map) {
+    egoLane = map?.ego_lane ?? null;
+    const groundZ = map?.ground_z;
+    const nearby = [], road = [], current = [];
+    for (const lane of Number.isFinite(groundZ) ? map.lanes ?? [] : []) {
+      if (!Array.isArray(lane.key) || lane.key.length !== 3 || !Array.isArray(lane.vertices) ||
+          lane.vertices.length % 9 !== 0 || !lane.vertices.every(Number.isFinite)) continue;
+      const onCurrentRoad = egoLane && lane.key[0] === egoLane[0];
+      const onCurrentLane = onCurrentRoad && lane.key.every((id, i) => id === egoLane[i]);
+      const base = onCurrentRoad ? road : nearby;
+      for (let i = 0; i < lane.vertices.length; i += 3) {
+        const x = lane.vertices[i], y = lane.vertices[i + 1];
+        base.push(x, y, groundZ);
+        if (onCurrentLane) current.push(x, y, groundZ);
+      }
+    }
+    uploadLayer(laneLayer, new Float32Array(nearby));
+    uploadLayer(roadLayer, new Float32Array(road));
+    uploadLayer(currentLaneLayer, new Float32Array(current));
+    updateLaneStatus();
+  }
 
   function boxLabelGroup(id, layer, direction) {
     return {element: document.getElementById(id), layer, direction, boxes: new Float32Array(0)};
@@ -261,6 +307,21 @@ function run(channels, response) {
     gl.uniform1f(uniforms.inverseDistance, inverseDistance);
     gl.uniform1f(uniforms.nearClipW, nearW);
     gl.uniform1f(uniforms.pointSize, 2 * pixelRatio);
+    if (showMap()) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.enable(gl.DEPTH_TEST);
+      // Blend the highlight over the base road at the same height.
+      gl.depthFunc(gl.LEQUAL);
+      laneLayers.forEach((layer, index) => {
+        if (layer.toggle.checked && layer.count) drawLayer(layer, [0.32, 0.49, 0.68][index]);
+      });
+      gl.depthFunc(gl.LESS);
+      // The display plane can cross vehicle meshes. Keep their depth pass independent.
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+    }
     if (!reconstructionControl.hidden && showReconstruction.checked && meshLayer.count) {
       gl.bindBuffer(gl.ARRAY_BUFFER, meshShadeBuffer);
       gl.vertexAttribPointer(faceShade, 1, gl.FLOAT, false, 0, 0);
@@ -275,10 +336,11 @@ function run(channels, response) {
     positionBoxLabels(right, up, back, scaleX, scaleY, depth, inverseDistance);
   }
 
-  function drawLayer({mode, color, buffer, count}) {
+  function drawLayer({mode, color, buffer, count}, opacity = 1) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.vertexAttribPointer(point, 3, gl.FLOAT, false, 0, 0);
     gl.uniform3f(uniforms.layerColor, color[0] / 255, color[1] / 255, color[2] / 255);
+    gl.uniform1f(uniforms.layerOpacity, opacity);
     gl.drawArrays(mode, 0, count);
   }
 
@@ -430,6 +492,42 @@ function run(channels, response) {
   let etag = null, selection = 0, lastStatus = "";
   let pollTimer, frameRequest;
   let reconstructionEnabled = false;
+  let displayedFrame = null;
+  let mapRequest = null;
+  let mapFrame = null;
+
+  function resetMap() {
+    mapRequest?.abort();
+    mapRequest = null;
+    mapFrame = null;
+    if (laneEnabled) uploadLaneLayers(null);
+  }
+
+  async function fetchMap(redraw = true) {
+    if (!showMap() || displayedFrame === null || mapFrame === displayedFrame || mapRequest) return;
+    const frame = displayedFrame;
+    const request = new AbortController();
+    mapRequest = request;
+    try {
+      const query = new URLSearchParams({channel: channel.value, frame_id: frame});
+      const result = await fetch(`/api/map?${query}`, {
+        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(2000)]),
+      });
+      const map = result.ok && result.status !== 204 ? await result.json() : null;
+      if (mapRequest !== request || displayedFrame !== frame) return;
+      if (String(map?.frame_id) === frame && Array.isArray(map.lanes)) {
+        uploadLaneLayers(map);
+        mapFrame = frame;
+        if (redraw) draw();
+      }
+    } catch (error) {
+      // A failed map fetch can be retried on the next point cloud poll.
+    } finally {
+      if (mapRequest === request) mapRequest = null;
+    }
+  }
+
+  for (const {toggle} of laneLayers) toggle.addEventListener("change", fetchMap);
 
   function invalidateFrameRequest() {
     selection++;
@@ -437,6 +535,8 @@ function run(channels, response) {
     clearTimeout(pollTimer);
     frameRequest?.abort();
     meshLayer.count = 0;
+    displayedFrame = null;
+    resetMap();
   }
 
   channel.addEventListener("change", () => {
@@ -479,6 +579,7 @@ function run(channels, response) {
         return;
       }
       if (response.status === 304) {
+        fetchMap();
         status.textContent = lastStatus;
         return;
       }
@@ -508,10 +609,16 @@ function run(channels, response) {
       if (annotations.gt?.length !== gtCount || annotations.pred?.length !== predCount) {
         throw new Error("Invalid box annotations");
       }
+      const frame = response.headers.get("X-Frame-Id");
+      if (frame !== displayedFrame) {
+        resetMap();
+        displayedFrame = frame;
+      }
+      await fetchMap(false);
+      if (selected !== selection) return;
       updateFrame(floats.subarray(0, gtOffset), floats.subarray(gtOffset, predOffset),
         floats.subarray(predOffset, meshOffset), annotations, floats.subarray(meshOffset, snapshot ? endOffset : meshOffset));
       etag = response.headers.get("ETag");
-      const frame = response.headers.get("X-Frame-Id");
       const sourcePoints = Number(response.headers.get("X-Source-Points"));
       const total = count < sourcePoints ? ` / ${sourcePoints.toLocaleString()}` : "";
       lastStatus = `${channel.value} · Frame ${frame} · ${count.toLocaleString()}${total} points · ${gtCount} GT · ${predCount} predicted`;
@@ -539,6 +646,8 @@ function run(channels, response) {
   reconstructionControl.hidden = !reconstructionEnabled;
   showReconstruction.checked = reconstructionEnabled;
   trackingControl.hidden = response.headers.get("X-Tracking-Enabled") !== "1";
+  for (const control of [laneNearbyControl, laneRoadControl, laneCurrentControl]) control.hidden = !laneEnabled;
+  updateLaneStatus();
   syncConfidence(response);
   poll();
 }

@@ -5,10 +5,7 @@ from time import monotonic, perf_counter
 
 import numpy as np
 
-
-MAX_CANDIDATE_BOXES = 8
-MAX_FITTED_VEHICLES = 5
-MIN_CONSECUTIVE_HITS = 3
+from .reconstruction_config import ReconstructionConfig
 
 
 def without_ego_prediction(prediction, ego_box):
@@ -41,12 +38,13 @@ def _yaw_rotation(yaw):
 class VehicleShapeReconstructor:
     """Fit a small set of confident car detections in the LiDAR coordinate frame."""
 
-    def __init__(self, matrices_dir=None):
+    def __init__(self, config):
         # Fail early if the optional marching-cubes dependency is unavailable.
         import skimage.measure
         from vehicle_reconstruction_gcpr16 import GCPR16Reconstructor, GCPR16Scene
 
-        self._model = GCPR16Reconstructor(matrices_dir=matrices_dir)
+        self._config = config
+        self._model = GCPR16Reconstructor(matrices_dir=config.matrices_dir)
         self._scene = GCPR16Scene
 
     def ego_mesh(self, box):
@@ -72,11 +70,12 @@ class VehicleShapeReconstructor:
         """Return successful meshes paired with their original detection row."""
         if boxes is None or labels is None or scores is None or not len(boxes):
             return ()
+        config = self._config
         boxes = np.asarray(boxes, dtype=np.float64)[:, :7]
         scores = np.asarray(scores)
         is_car = np.char.lower(np.asarray(labels, dtype=str)) == "car"
         valid = (is_car & np.isfinite(boxes).all(axis=1) & np.isfinite(scores)
-                 & (boxes[:, 3:6] > 0).all(axis=1) & (np.linalg.norm(boxes[:, :2], axis=1) <= 45))
+                 & (boxes[:, 3:6] > 0).all(axis=1) & (np.linalg.norm(boxes[:, :2], axis=1) <= config.max_distance_m))
         indices = np.flatnonzero(valid)
         if not len(indices):
             return ()
@@ -84,20 +83,21 @@ class VehicleShapeReconstructor:
         xyz = np.asarray(points[:, :3], dtype=np.float64)
         xyz = xyz[np.isfinite(xyz).all(axis=1)]
 
-        # Check at most the eight highest-scoring ROIs, and fit at most three with enough returns.
-        # An oriented-box crop is cheaper than running the solver on nearly empty detections.
-        candidate_rows = indices[:MAX_CANDIDATE_BOXES]
+        # Crop the strongest detections first and skip those with too few returns.
+        candidate_rows = indices[:config.max_candidate_boxes]
         bounds = boxes[candidate_rows]
         scene = self._scene(xyz, bounds, coordinate_frame="lidar", vehi_reconstructor=self._model)
         vehicles = scene.get_vehicles()
-        selected = np.flatnonzero(vehicles.pts.num_points_per_cloud() >= 20)[:MAX_FITTED_VEHICLES]
+        selected = np.flatnonzero(vehicles.pts.num_points_per_cloud() >= config.min_points)[:config.max_fitted_vehicles]
         if not len(selected):
             return ()
         if len(selected) != len(bounds):
             scene = self._scene(xyz, bounds[selected], coordinate_frame="lidar", vehi_reconstructor=self._model)
-        scene.pose_estimate(iter=3, point_threshold=19, max_solver_iterations=16, max_distance=None)
+        scene.pose_estimate(iter=config.fit_iterations, point_threshold=config.min_points - 1,
+                            max_solver_iterations=config.max_solver_iterations,
+                            cost_tolerance=config.cost_tolerance, max_distance=None)
         vehicles = scene.get_vehicles()
-        meshes, _ = vehicles.reconstruct_at_scene(self._model, threshold=19)
+        meshes, _ = vehicles.reconstruct_at_scene(self._model, threshold=config.min_points - 1)
         return tuple(
             (int(candidate_rows[selected[index]]), vertices[faces].reshape(-1, 3))
             for index, vertices, faces in zip(vehicles.reconstructed_indices, meshes.verts_list(), meshes.faces_list())
@@ -106,21 +106,24 @@ class VehicleShapeReconstructor:
 
 
 class TrackedVehicleShapes:
-    """Retain successful meshes in box-local coordinates for each active track."""
+    """Refresh active tracks periodically and place their latest meshes in each frame."""
 
-    def __init__(self, fit_indexed):
+    def __init__(self, fit_indexed, logger, config):
+        self._config = config
         self._fit_indexed = fit_indexed
+        self._logger = logger
         self._revision = None
         self._meshes = {}
-        self._next_fit = 0.0
+        self._last_fit_attempt = {}
 
-    def update(self, revision, points, boxes, labels, scores, assignments, active_ids):
+    def update(self, revision, scan_frame, points, boxes, labels, scores, assignments, active_ids):
         if revision != self._revision:
             self._revision = revision
             self._meshes.clear()
-            self._next_fit = 0.0
-        self._meshes = {track_id: mesh for track_id, mesh in self._meshes.items()
-                        if track_id in active_ids}
+            self._last_fit_attempt.clear()
+        for track_id in self._last_fit_attempt.keys() - active_ids:
+            del self._last_fit_attempt[track_id]
+            self._meshes.pop(track_id, None)
         if boxes is None or labels is None or scores is None or not len(boxes):
             return (), 0.0
 
@@ -128,19 +131,25 @@ class TrackedVehicleShapes:
         assigned = [(row, track_id, hits) for row, track_id, hits in assignments
                     if track_id in active_ids and 0 <= row < len(boxes)
                     and np.isfinite(boxes[row, :7]).all() and (boxes[row, 3:6] > 0).all()]
+        config = self._config
         candidates = [(row, track_id) for row, track_id, hits in assigned
-                      if hits >= MIN_CONSECUTIVE_HITS and track_id not in self._meshes
-                      and str(labels[row]).lower() == "car"]
+                      if scan_frame is not None and hits >= config.min_consecutive_hits
+                      and str(labels[row]).lower() == "car"
+                      and scan_frame - self._last_fit_attempt.get(track_id, -float("inf")) >= config.refit_interval_frames]
         elapsed = 0.0
-        now = monotonic()
-        if candidates and now >= self._next_fit:
-            self._next_fit = now + 0.5
-            rows, ids = zip(*candidates)
+        if candidates:
+            # Fit the longest-waiting tracks first so the per-job vehicle limit is shared.
+            candidates.sort(key=lambda pair: (self._last_fit_attempt.get(pair[1], -float("inf")), -scores[pair[0]]))
+            rows, ids = zip(*candidates[:config.max_fitted_vehicles])
             rows = list(rows)
+            self._last_fit_attempt.update(dict.fromkeys(ids, scan_frame))
             started = perf_counter()
-            for index, mesh in self._fit_indexed(points, boxes[rows], labels[rows], scores[rows]):
-                box = boxes[rows[index]]
-                self._meshes[ids[index]] = (mesh - box[:3]) @ _yaw_rotation(box[6])
+            try:
+                for index, mesh in self._fit_indexed(points, boxes[rows], labels[rows], scores[rows]):
+                    box = boxes[rows[index]]
+                    self._meshes[ids[index]] = (mesh - box[:3]) @ _yaw_rotation(box[6])
+            except Exception:
+                self._logger.exception("GCPR16 tracked shape fit failed for scan %s", scan_frame)
             elapsed = perf_counter() - started
 
         meshes = tuple(self._meshes[track_id] @ _yaw_rotation(boxes[row, 6]).T + boxes[row, :3]
@@ -151,7 +160,8 @@ class TrackedVehicleShapes:
 class ReconstructionWorker:
     """Run fits serially; only the latest pending job per channel is retained."""
 
-    def __init__(self, fit, on_complete, logger):
+    def __init__(self, fit, on_complete, logger, config=None):
+        self._config = config if config is not None else ReconstructionConfig()
         self._fit = fit
         self._on_complete = on_complete
         self._logger = logger
@@ -168,8 +178,10 @@ class ReconstructionWorker:
         with self._condition:
             if self._closed:
                 return
-            if tracking is None and now - self._last_submission.get(channel, -float("inf")) < 0.5:
-                return
+            if tracking is None:
+                last = self._last_submission.get(channel, -float("inf"))
+                if now - last < self._config.untracked_fit_interval_seconds:
+                    return
             self._last_submission[channel] = now
             if boxes is None or not len(boxes):
                 job = (frame, None, None, None, None, tracking)
@@ -193,9 +205,12 @@ class ReconstructionWorker:
             try:
                 if tracking is not None:
                     if channel not in self._tracked_shapes:
-                        self._tracked_shapes[channel] = TrackedVehicleShapes(self._fit.fit_indexed)
+                        self._tracked_shapes[channel] = TrackedVehicleShapes(
+                            self._fit.fit_indexed, self._logger, self._config,
+                        )
+                    scan_frame, assignments, active_ids = tracking
                     meshes, elapsed = self._tracked_shapes[channel].update(
-                        frame.confidence_revision, points, boxes, labels, scores, *tracking,
+                        frame.confidence_revision, scan_frame, points, boxes, labels, scores, assignments, active_ids,
                     )
                 else:
                     meshes = self._fit(points, boxes, labels, scores) if boxes is not None else ()

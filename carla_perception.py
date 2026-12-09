@@ -18,6 +18,7 @@ import pcdet.config
 import argparse
 from copy import deepcopy
 from itertools import repeat
+from math import hypot
 from pathlib import Path
 
 from sensor_std import LidarConfig
@@ -84,6 +85,11 @@ def parse_arguments():
         help="offer the road-plane overlay in the Web RGB camera even without KITTI recording",
     )
     argparser.add_argument(
+        "--web-lane-gt",
+        action="store_true",
+        help="render nearby lane ground truth in the Web 3D preview",
+    )
+    argparser.add_argument(
         "--lidar-config",
         metavar="YAML",
         help="attach a LiDAR with this YAML (no LiDAR if omitted)",
@@ -110,14 +116,9 @@ def parse_arguments():
         help="enable PointPillar object detection (off by default)",
     )
     argparser.add_argument(
-        "--web-reconstruct",
-        action="store_true",
-        help="enable GCPR16 shape reconstruction for car detections in the browser preview",
-    )
-    argparser.add_argument(
-        "--reconstruction-matrices-dir",
-        metavar="PATH",
-        help="override the GCPR16 pretrained matrices directory",
+        "--reconstruction-config",
+        metavar="YAML",
+        help="enable GCPR16 vehicle reconstruction in the Web preview using this YAML",
     )
     argparser.add_argument(
         "-n",
@@ -136,20 +137,22 @@ def parse_arguments():
         argparser.error("--web-preview-port must be between 0 and 65535")
     if args.camera_config and not args.web_preview:
         argparser.error("--camera-config requires --web-preview")
+    if args.web_lane_gt and not args.web_preview:
+        argparser.error("--web-lane-gt requires --web-preview")
+    if args.web_lane_gt and not args.lidar_config:
+        argparser.error("--web-lane-gt requires --lidar-config")
     if args.web_road_plane and not (args.web_preview and args.camera_config):
         argparser.error("--web-road-plane requires --web-preview and --camera-config")
     if args.kitti_capture_config and not (args.web_preview and args.camera_config):
         argparser.error("--kitti-capture-config requires --web-preview and --camera-config")
-    if args.web_reconstruct and not args.web_preview:
-        argparser.error("--web-reconstruct requires --web-preview")
-    if args.reconstruction_matrices_dir and not args.web_reconstruct:
-        argparser.error("--reconstruction-matrices-dir requires --web-reconstruct")
+    if args.reconstruction_config and not args.web_preview:
+        argparser.error("--reconstruction-config requires --web-preview")
     if args.evaluate and not args.object_detect:
         argparser.error("--evaluate requires --object-detect")
     if not args.lidar_config:
         for flag, enabled in (
             ("--preview", args.preview), ("--kitti-capture-config", args.kitti_capture_config),
-            ("--object-detect", args.object_detect), ("--web-reconstruct", args.web_reconstruct),
+            ("--object-detect", args.object_detect), ("--reconstruction-config", args.reconstruction_config),
         ):
             if enabled:
                 argparser.error(f"{flag} requires --lidar-config")
@@ -273,6 +276,15 @@ def main(args):
         if not any(camera.name == capture_config.camera for camera in camera_configs):
             raise SystemExit(f"KITTI capture camera {capture_config.camera!r} is not in --camera-config")
 
+    reconstruction_config = None
+    if args.reconstruction_config:
+        from web_preview.reconstruction_config import ReconstructionConfig
+
+        try:
+            reconstruction_config = ReconstructionConfig.load(args.reconstruction_config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid reconstruction config: {exc}") from exc
+
     client = carla_client(host=args.host, port=args.port, logger=logger)
     client.init_client(timeout=60.0 if env_config.map is not None else 10.0)
     client.start_client(map_name=env_config.map)
@@ -281,7 +293,8 @@ def main(args):
         env_config.apply(client.carla_world)
         client.launch_custom_scenario()
         lidar = client.attach_lidar(lidar_config) if lidar_config is not None else None
-        run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger)
+        run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger,
+                       reconstruction_config=reconstruction_config)
     finally:
         try:
             if client.lidar_t is not None:
@@ -291,7 +304,7 @@ def main(args):
         print("\nCarLA client closed!")
 
 
-def run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger):
+def run_perception(args, client, lidar, gt_config, camera_configs, capture_config, logger, *, reconstruction_config=None):
     initial_frame = client.carla_world.tick()  # Let the ego vehicle initialize.
     gt_source = None
     pcs_dataset = None
@@ -342,6 +355,7 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
     recorder = None
     road_source = None
     road_preview = None
+    lane_source = None
     gt_frames = {}
     reconstruct = None
     ego_box = None
@@ -371,11 +385,11 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                 trackers = {channel: LidarTracking() for channel in preview_channels}
                 ego_box = lidar.ego_box_in_lidar()
             ego_mesh = None
-            if args.web_reconstruct:
+            if reconstruction_config is not None:
                 try:
                     from web_preview.reconstruction import VehicleShapeReconstructor
 
-                    reconstructor = VehicleShapeReconstructor(args.reconstruction_matrices_dir)
+                    reconstructor = VehicleShapeReconstructor(reconstruction_config)
                     ego_geometry = ego_box if ego_box is not None else lidar.ego_box_in_lidar()
                     ego_mesh = reconstructor.ego_mesh(ego_geometry)
                     ego_box = ego_geometry
@@ -423,6 +437,10 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                             raise SystemExit(f"KITTI depth camera for {config.name!r} unavailable: {exc}") from exc
             if recorder is not None:
                 lidar.on_scan = recorder.add_lidar
+            if args.web_lane_gt:
+                from sensor_std.lane_ground_truth import LaneGroundTruthSource
+
+                lane_source = LaneGroundTruthSource(client.carla_world, client.vehicle.id)
             if road_preview is not None:
                 from kitti_capture.road_plane import RoadPlaneSource
 
@@ -437,7 +455,7 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                 preview_channels, port=args.web_preview_port,
                 reconstruct=reconstruct, ego_mesh=ego_mesh, logger=logger,
                 confidence=initial_threshold, tracking=bool(trackers), cameras=camera_previews,
-                recorder=recorder,
+                recorder=recorder, lane_gt=lane_source is not None, reconstruction_config=reconstruction_config,
             )
             try:
                 url = web_preview.start()
@@ -456,6 +474,14 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
             initial_boxes = gt_source.collect(initial_frame)
             if initial_boxes is not None:
                 gt_frames[initial_frame] = initial_boxes
+        lane_snapshots = {}
+        last_lane_scan = None
+        lane_map = None
+        if lane_source is not None:
+            ground_box = ego_box if ego_box is not None else lidar.ego_box_in_lidar()
+            lane_ground_z = float(ground_box[2] - ground_box[5] / 2)
+            snapshot = client.carla_world.get_snapshot()
+            lane_snapshots[snapshot.frame] = snapshot
         with torch.no_grad():
             data_stream = pcs_dataset if pcs_dataset is not None else repeat({})
             for idx, data_series in enumerate(data_stream):
@@ -463,6 +489,23 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                     raise replay_finished()
 
                 ticking_time, capture_frame = carla_ticking(client, idx, None)
+                snapshot = None
+                if web_preview is not None:
+                    snapshot = client.carla_world.get_snapshot()
+                    ego = snapshot.find(client.vehicle.id)
+                    velocity = ego.get_velocity() if ego is not None else None
+                    web_preview.publish_speed(
+                        3.6 * hypot(velocity.x, velocity.y, velocity.z) if velocity is not None else None
+                    )
+                if lane_source is not None and snapshot is not None:
+                    lane_snapshots[snapshot.frame] = snapshot
+                    if len(lane_snapshots) > 32:
+                        del lane_snapshots[next(iter(lane_snapshots))]
+                    scan_frame = lidar.last_scan_frame
+                    if lidar.last_scan_pose is not None and scan_frame != last_lane_scan:
+                        lane_map = lane_source.collect(lane_snapshots.get(scan_frame), lidar.last_scan_pose[1])
+                        lane_map["ground_z"] = lane_ground_z
+                        last_lane_scan = scan_frame
                 road_points = None
                 wants_road_recording = False
                 if road_source is not None:
@@ -552,7 +595,8 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                             if ego_box is not None:
                                 preview_prediction = without_ego_prediction(preview_prediction, ego_box)
                             tracks = None
-                            reconstruction_tracking = ((), frozenset()) if reconstruct is not None else None
+                            scan_frame = lidar.last_scan_frame
+                            reconstruction_tracking = (scan_frame, (), frozenset()) if reconstruct is not None else None
                             if trackers:
                                 if tracking_revision is not None and tracking_revision != confidence_revision:
                                     trackers = {channel: LidarTracking() for channel in trackers}
@@ -563,10 +607,10 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                                     started_tracking = time.perf_counter()
                                     tracks = tracker.update(
                                         preview_prediction, *scan_pose,
-                                        frame_number=client.lidar_t.last_scan_frame,
+                                        frame_number=scan_frame,
                                     )
                                     if reconstruct is not None:
-                                        reconstruction_tracking = (tracker.assignments, tracker.active_ids)
+                                        reconstruction_tracking = (scan_frame, tracker.assignments, tracker.active_ids)
                                     tracking_time = time.perf_counter() - started_tracking
                             web_preview.publish(
                                 channel_name,
@@ -577,7 +621,7 @@ def run_perception(args, client, lidar, gt_config, camera_configs, capture_confi
                                 pred_boxes=preview_prediction.get("boxes_lidar"),
                                 pred_labels=preview_prediction.get("name"),
                                 pred_scores=preview_prediction.get("score"),
-                                tracks=tracks,
+                                tracks=tracks, lane_map=lane_map,
                                 reconstruction_tracking=reconstruction_tracking,
                                 confidence_revision=confidence_revision,
                                 compute_seconds=(
